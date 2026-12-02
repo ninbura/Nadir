@@ -9,6 +9,7 @@ All results below are reproducible with the cargo examples in `crates/nadir-core
 ```sh
 cargo run -p nadir-core --example probe_readonly -- --ip <camera-ip>
 cargo run -p nadir-core --example probe_motion -- --ip <camera-ip> <subcommand>
+cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json list
 ```
 
 > All addresses below use RFC 5737 / placeholder notation (`<camera-ip>`).
@@ -19,11 +20,13 @@ cargo run -p nadir-core --example probe_motion -- --ip <camera-ip> <subcommand>
 
 1. **VISCA absolute pan/tilt obeys well past ±60°** — tested to `-63°`, `-70°`, `-78°`, and `-85°` tilt, settling within **1 VISCA step (`0.075°`)** in ~0.6–2.1 s.
 2. **VISCA `Completion` (`90 51 FF`) arrives early (~10 ms)** before physical gimbal motion finishes. Arrival must be detected by polling VISCA pan/tilt inquiry (~0.8 ms RTT) until the position stabilizes.
-3. **Roll trim (`PUT /camera/sdk/ptz/rollbias`)** is strictly clamped by firmware to **`[-10.0, 10.0]`** (out-of-range values return HTTP 400). It is global on the camera, so Nadir applies it **after** each shot's pan/tilt move settles and verifies it by readback.
-4. **Shot recall strategy for `nadir-core`:**
-   - Send VISCA absolute pan/tilt (`81 01 06 02`) and zoom (`81 01 04 47` / HTTP `PUT /camera/sdk/ptz/zoom`).
-   - Poll VISCA pan/tilt inquiry (`81 09 06 12 FF`) until stable (3 consecutive readings within `±1` step / `0.075°`).
-   - Apply `PUT /camera/sdk/ptz/rollbias` (clamped to `[-10.0, 10.0]`) and verify with `GET /camera/sdk/ptz/rollbias`, retrying briefly if dropped while settling.
+3. **Roll trim (`PUT /camera/sdk/ptz/rollbias`)** is strictly clamped by firmware to **`[-10.0, 10.0]`** (out-of-range values return HTTP 400). It is global on the camera, so Nadir sends it alongside the final pan/tilt move and verifies it by readback after settling.
+4. **VISCA pan/tilt cancels in-flight zoom:** Any VISCA absolute pan/tilt command (`81 01 06 02`) arriving *after* a zoom command (whether VISCA direct zoom or HTTP `PUT /camera/sdk/ptz/zoom`) cancels the zoom move in firmware. Always send the final VISCA pan/tilt command **before** sending zoom.
+5. **Gravity singularity & cross-center roll wrapping:** Near `-90°` world pitch (`y_euler_angle` within ~5–8° of gravity), the gimbal's horizon-leveling loop hunts in roll. On a forward-tilted mount, slewing straight across `pan = 0°` through `-90°` world pitch can flip the roll motor into its `+135°` mechanical end-stop. Arcing through a shallower center waypoint (`pan = 0°, tilt = -15°`) avoids the pole and unwinds roll cleanly every time.
+6. **Shot recall strategy for `nadir-core`:**
+   - Check whether the move crosses `pan = 0°` with steep interpolated tilt (`< -22°`); if so, pass through a shallower waypoint (`pan = 0°, tilt = -15°`) until clear (`tilt >= -20°` and `|pan| <= 8°`).
+   - Send the **final** VISCA absolute pan/tilt (`81 01 06 02`) **first**, followed immediately by VISCA direct zoom (`81 01 04 47`) and HTTP `PUT /camera/sdk/ptz/rollbias` (clamped to `[-10.0, 10.0]`) so all four axes move simultaneously.
+   - Poll VISCA pan/tilt inquiry (`81 09 06 12 FF`) until stable (3 consecutive readings within `±1` step / `0.075°`), wait briefly for zoom to finish ramping (retrying if short), and verify `roll_bias` via `GET /camera/sdk/ptz/rollbias` (retrying if dropped).
    - Apply optional exposure, white balance, and focus settings when stored on the shot.
    - Use VISCA inquiries rather than OSC for position feedback so no inbound UDP firewall rule (port 57120) is needed on Windows/macOS.
    - Use `POST /camera/sdk/ptz/gimbalcontrol` (with guaranteed stop-on-error/timeout cleanup) for continuous jogs, and deterministic VISCA absolute steps for Stream Deck nudges.
@@ -118,3 +121,18 @@ Slots above 2 work on firmware 7.2.14.1. Nadir still stores unlimited shots in s
 ### 9. Concurrent UVC Video Activity
 
 **Not verified on live UVC stream during this run:** the camera reported `usb_mode: 4` and no Tail 2 UVC interface was enumerated on the macOS host at test time. Re-verify network control while an application is actively streaming UVC video from the Tail 2.
+
+### 10. Gravity Singularity, Roll End-Stop Wrapping, and Zoom Ordering
+
+Live multi-shot testing (`examples/shots.rs`) on a forward-tilted inverted overhead mount uncovered three important firmware behaviors:
+
+1. **Gravity singularity near `-90°` world pitch (`y_euler_angle`):**
+   - The Tail 2 gimbal continuously levels the horizon against gravity (no FPV / roll-lock mode).
+   - At `y_euler_angle = -85.1°`, the roll motor (`x_joint_angle`) hunted continuously (`-16°/s`). At `-83.2°`, world roll drifted `±0.5°`. At `-81.1°` and above, velocity stayed at `0.00°/s` with no hunting.
+2. **Cross-center roll wrapping into `+135°` mechanical stop:**
+   - On a mount tilted ~51° forward, slewing directly between opposite pan sides at steep tilt (`pan +38.3°, tilt -38.7°` -> `pan -27.4°, tilt -43.1°`) swept `(pan = 0°, tilt ≈ -41°)` straight through `-90°` world pitch, flipping the roll motor into its `+135.35°` end-stop (`x_euler_angle = -131.5°`).
+   - **Mitigation verified (7/7 transitions):** Passing through a shallower waypoint (`pan = 0°, tilt = -15°`, handing off as soon as `tilt >= -20°` and `|pan| <= 8°`) adds only ~0.35 s, eliminates roll wrapping, and achieved **`0.00°` roll-joint spread** (`-81.68°` on 3/3 recalls from different starting shots; `0.13°` max spread on `x_euler_angle`).
+3. **VISCA pan/tilt cancels in-flight zoom (command ordering):**
+   - Sending VISCA direct zoom (`81 01 04 47`) *before* VISCA absolute pan/tilt (`81 01 06 02`) — or sending HTTP `PUT /camera/sdk/ptz/zoom` before VISCA pan/tilt — resulted in firmware cancelling the zoom move (`2.3x -> 2.0x` stayed stuck at `2.3x`).
+   - Sending the **final VISCA pan/tilt command first**, followed immediately by VISCA direct zoom and HTTP `PUT /camera/sdk/ptz/rollbias`, executed all four axes simultaneously and hit `2.00x`, `2.60x`, and `2.30x` accurately on the first attempt.
+   - Note on HTTP zoom: `PUT /camera/sdk/ptz/zoom` requires both `ratio` and `speed` (`0..=10`); omitting `speed` or passing `>10` returns HTTP 400.
