@@ -136,3 +136,11 @@ Live multi-shot testing (`examples/shots.rs`) on a forward-tilted inverted overh
    - Sending VISCA direct zoom (`81 01 04 47`) *before* VISCA absolute pan/tilt (`81 01 06 02`) — or sending HTTP `PUT /camera/sdk/ptz/zoom` before VISCA pan/tilt — resulted in firmware cancelling the zoom move (`2.3x -> 2.0x` stayed stuck at `2.3x`).
    - Sending the **final VISCA pan/tilt command first**, followed immediately by VISCA direct zoom and HTTP `PUT /camera/sdk/ptz/rollbias`, executed all four axes simultaneously and hit `2.00x`, `2.60x`, and `2.30x` accurately on the first attempt.
    - Note on HTTP zoom: `PUT /camera/sdk/ptz/zoom` requires both `ratio` and `speed` (`0..=10`); omitting `speed` or passing `>10` returns HTTP 400.
+
+### 11. Remote Hibernate / Wake (`poweroff` / `poweron`)
+
+- **No Wake-on-LAN (WOL):** After a hard shutdown, the network interface powers off and magic packets do not wake the camera.
+- **HTTP soft-hibernate works over Ethernet:**
+  - `POST /camera/sdk/poweroff` (`200 OK`, requires `Content-Length: 0` or lighttpd returns `411`) transitions `power_status` through `REMO_CAMERA_POWER_STATUS_SUSPENDING`, stows the gimbal, and suspends the camera/video pipeline (`GET /camera/sdk/device_info` returns HTTP `405`) while keeping the embedded web server alive (`GET /` continues returning HTTP `200`).
+  - `POST /camera/sdk/poweron` (`200 OK`) wakes the unit over Ethernet: `power_status` reaches `REMO_CAMERA_POWER_STATUS_READY` in ~16–17 s, followed by ~4–5 s for the gimbal's physical un-stow routine. Wait for gimbal velocities to settle (~21 s total) before recalling a shot.
+- **OSC `WakeSleep` ignored:** Sending `/OBSBOT/WebCam/General/WakeSleep` (`0` or `0, 0`) to UDP 57110 had no effect on firmware `7.2.14.1`.

@@ -37,8 +37,9 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 ## Hardware safety rules
 
-- Never call power-off, factory reset, firmware update, SD format, network
-  configuration changes, or USB/output mode changes.
+- Never call factory reset, firmware update, SD format, network configuration
+  changes, or USB/output mode changes. Only call `poweroff` / `poweron`
+  (hibernate/wake) when explicitly requested.
 - Any joystick-style (`gimbalcontrol`) move must send its stop command in a
   guaranteed cleanup path, including on errors and timeouts.
 - Bind Nadir's own local API strictly to `127.0.0.1`.
