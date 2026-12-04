@@ -1,6 +1,24 @@
-//! Core camera control library for Nadir.
+//! Core async camera control library for Nadir, an unofficial controller for
+//! OBSBOT Tail 2 cameras.
 
+pub mod config;
 pub mod error;
+pub mod http;
+pub mod motion;
+pub mod shot;
 pub mod visca;
+pub mod ws;
 
+pub use config::Config;
 pub use error::{Error, Result};
+pub use http::{
+    CameraPreset, DeviceInfo, ExposureSettings, FocusSettings, GimbalTelemetry, HttpClient,
+    ImageSettings, PowerState, WhiteBalanceSettings,
+};
+pub use motion::{
+    AxisLock, CameraController, JogInput, JogMapping, JogSession, RecallOptions, RecallReport,
+    wake_camera,
+};
+pub use shot::{Shot, ShotStore};
+pub use visca::{PanTiltPosition, ViscaTransport};
+pub use ws::{StatusSnapshot, StatusWatcher};

@@ -1,37 +1,30 @@
-//! Software shot capture and recall test tool (outside camera preset slots).
-//!
-//! Uses the Phase 0 motion strategy:
-//! 1. VISCA absolute pan/tilt + zoom, plus HTTP `roll_bias` sent alongside the slew.
-//! 2. Poll VISCA pan/tilt inquiry until settled (3 stable readings within +/-1 step).
-//! 3. Verify `roll_bias` by readback and retry if firmware dropped it during motion.
+//! CLI wrapper around `nadir-core` for capturing, recalling, nudging, and managing shots.
 //!
 //! Usage:
-//!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json capture "Seaboard"
-//!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json recall "Seaboard"
 //!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json list
+//!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json capture "Desk"
+//!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json recall "Desk"
+//!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json nudge --pan 2.0
+//!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json sleep
+//!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json wake
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use nadir_core::visca::{self, Frame, PanTiltPosition, PayloadType, Reply};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use tokio::net::UdpSocket;
-use tokio::time::{sleep, timeout};
+use nadir_core::{CameraController, HttpClient, RecallOptions, ShotStore, wake_camera};
 
 #[derive(Debug, Parser)]
-#[command(about = "Capture and recall software shots on an OBSBOT Tail 2")]
+#[command(about = "Manage and recall Nadir software shots on an OBSBOT Tail 2")]
 struct Args {
     /// Camera IP address (or set NADIR_CAMERA_IP).
     #[arg(long, env = "NADIR_CAMERA_IP")]
     ip: IpAddr,
 
-    /// Path to JSON shot store file.
+    /// Path to JSON shot store file (defaults to Nadir's platform data directory).
     #[arg(long)]
-    file: PathBuf,
+    file: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Command,
@@ -39,12 +32,15 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// List saved shots in the JSON file.
+    /// List saved shots in the shot store.
     List,
-    /// Capture the camera's current pose (pan, tilt, zoom, roll_bias) into the JSON file.
+    /// Capture the camera's current pose into the shot store.
     Capture {
-        /// Shot name (updates existing shot if name matches).
+        /// Shot name (updates existing shot if name matches case-insensitively).
         name: String,
+        /// Also capture exposure, white balance, and focus settings.
+        #[arg(long)]
+        with_image: bool,
     },
     /// Recall a saved shot by name.
     Recall {
@@ -53,233 +49,71 @@ enum Command {
         /// VISCA pan/tilt speed (1..=24, default 16).
         #[arg(long, default_value_t = 16)]
         speed: u8,
+        /// Disable center-crossing singularity avoidance arc.
+        #[arg(long)]
+        no_arc: bool,
+        /// Disable motor-encoder (`x_joint_angle`) roll trim.
+        #[arg(long)]
+        no_roll_trim: bool,
     },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ShotFile {
-    shots: Vec<Shot>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct Shot {
-    name: String,
-    pan_deg: f64,
-    tilt_deg: f64,
-    zoom: f64,
-    roll_bias: f64,
-}
-
-struct ViscaClient {
-    sock: UdpSocket,
-    seq: u32,
-}
-
-impl ViscaClient {
-    async fn connect(ip: IpAddr) -> Result<Self> {
-        let sock = UdpSocket::bind("0.0.0.0:0").await?;
-        sock.connect(SocketAddr::new(ip, visca::DEFAULT_PORT))
-            .await?;
-        let mut client = Self { sock, seq: 0 };
-        let reset = Frame::encode(
-            PayloadType::ControlCommand,
-            0,
-            &visca::RESET_SEQUENCE_PAYLOAD,
-        )?;
-        client.sock.send(&reset).await?;
-        let mut buf = [0u8; 256];
-        let _ = timeout(Duration::from_millis(500), client.sock.recv(&mut buf)).await;
-        client.seq = 1;
-        Ok(client)
-    }
-
-    fn next_seq(&mut self) -> u32 {
-        let s = self.seq;
-        self.seq = self.seq.wrapping_add(1);
-        s
-    }
-
-    async fn inquire_pan_tilt(&mut self) -> Result<PanTiltPosition> {
-        let seq = self.next_seq();
-        let frame = Frame::encode(PayloadType::Inquiry, seq, &visca::INQ_PAN_TILT_POS)?;
-        self.sock.send(&frame).await?;
-        let mut buf = [0u8; 256];
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                bail!("timed out waiting for VISCA pan/tilt inquiry");
-            }
-            let n = timeout(rem, self.sock.recv(&mut buf)).await??;
-            let decoded = Frame::decode(&buf[..n])?;
-            if decoded.sequence != seq {
-                continue;
-            }
-            if let Reply::InquiryData(data) = Reply::parse(&decoded.payload)? {
-                return Ok(visca::parse_pan_tilt_position(&data)?);
-            }
-        }
-    }
-
-    async fn inquire_zoom(&mut self) -> Result<f64> {
-        let seq = self.next_seq();
-        let frame = Frame::encode(PayloadType::Inquiry, seq, &visca::INQ_ZOOM_POS)?;
-        self.sock.send(&frame).await?;
-        let mut buf = [0u8; 256];
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                bail!("timed out waiting for VISCA zoom inquiry");
-            }
-            let n = timeout(rem, self.sock.recv(&mut buf)).await??;
-            let decoded = Frame::decode(&buf[..n])?;
-            if decoded.sequence != seq {
-                continue;
-            }
-            if let Reply::InquiryData(data) = Reply::parse(&decoded.payload)? {
-                let raw = visca::parse_zoom_position(&data)?;
-                return Ok(f64::from(raw) / 1000.0);
-            }
-        }
-    }
-
-    async fn send_command(&mut self, payload: &[u8]) -> Result<()> {
-        let seq = self.next_seq();
-        let frame = Frame::encode(PayloadType::Command, seq, payload)?;
-        self.sock.send(&frame).await?;
-        let mut buf = [0u8; 256];
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            match timeout(rem, self.sock.recv(&mut buf)).await {
-                Ok(Ok(n)) => {
-                    let decoded = Frame::decode(&buf[..n])?;
-                    if decoded.sequence != seq {
-                        continue;
-                    }
-                    match Reply::parse(&decoded.payload)? {
-                        Reply::Completion { .. } => break,
-                        Reply::Error { code, .. } => {
-                            bail!(
-                                "VISCA command error 0x{code:02X}: {}",
-                                Reply::error_meaning(code)
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Err(e)) => return Err(e.into()),
-                Err(_) => break,
-            }
-        }
-        Ok(())
-    }
-}
-
-fn load_shots(path: &PathBuf) -> Result<ShotFile> {
-    if !path.exists() {
-        return Ok(ShotFile { shots: Vec::new() });
-    }
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading shot file {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing shot file {}", path.display()))
-}
-
-fn save_shots(path: &PathBuf, data: &ShotFile) -> Result<()> {
-    let text = serde_json::to_string_pretty(data)?;
-    std::fs::write(path, format!("{text}\n"))
-        .with_context(|| format!("writing shot file {}", path.display()))
-}
-
-async fn get_roll_bias(http: &reqwest::Client, ip: IpAddr) -> Result<f64> {
-    let url = format!("http://{ip}/camera/sdk/ptz/rollbias");
-    let json: Value = http.get(&url).send().await?.json().await?;
-    json.get("angle")
-        .and_then(Value::as_f64)
-        .context("missing angle in rollbias response")
-}
-
-async fn put_roll_bias(http: &reqwest::Client, ip: IpAddr, angle: f64) -> Result<f64> {
-    let target = (angle.clamp(-10.0, 10.0) * 10.0).round() / 10.0;
-    let url = format!("http://{ip}/camera/sdk/ptz/rollbias");
-    let resp = http
-        .put(&url)
-        .json(&json!({ "angle": target }))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        bail!("PUT rollbias {target:.1} returned HTTP {}", resp.status());
-    }
-    Ok(target)
-}
-
-async fn ensure_roll_bias(http: &reqwest::Client, ip: IpAddr, angle: f64) -> Result<f64> {
-    let target = (angle.clamp(-10.0, 10.0) * 10.0).round() / 10.0;
-    let initial = get_roll_bias(http, ip).await?;
-    if (initial - target).abs() <= 0.15 {
-        return Ok(initial);
-    }
-    eprintln!("  roll_bias post-slew check: wanted {target:.1}, read {initial:.1}; retrying...");
-    for attempt in 1..=4 {
-        put_roll_bias(http, ip, target).await?;
-        sleep(Duration::from_millis(350)).await;
-        let readback = get_roll_bias(http, ip).await?;
-        if (readback - target).abs() <= 0.15 {
-            return Ok(readback);
-        }
-        eprintln!(
-            "  roll_bias retry {attempt}: wanted {target:.1}, read {readback:.1}; retrying..."
-        );
-    }
-    let final_val = get_roll_bias(http, ip).await?;
-    bail!("roll_bias did not settle at {target:.1} (read back {final_val:.1})");
-}
-
-async fn wait_pan_tilt_settled(
-    visca: &mut ViscaClient,
-    max_wait: Duration,
-) -> Result<PanTiltPosition> {
-    let deadline = Instant::now() + max_wait;
-    let mut last = visca.inquire_pan_tilt().await?;
-    let mut stable = 0u8;
-    while Instant::now() < deadline {
-        sleep(Duration::from_millis(100)).await;
-        let cur = visca.inquire_pan_tilt().await?;
-        if (cur.pan_steps - last.pan_steps).abs() <= 1
-            && (cur.tilt_steps - last.tilt_steps).abs() <= 1
-        {
-            stable += 1;
-            if stable >= 3 {
-                return Ok(cur);
-            }
-        } else {
-            stable = 0;
-        }
-        last = cur;
-    }
-    Ok(last)
+    /// Nudge a single axis without affecting other axes.
+    Nudge {
+        /// Pan delta in degrees.
+        #[arg(long, allow_hyphen_values = true)]
+        pan: Option<f64>,
+        /// Tilt delta in degrees.
+        #[arg(long, allow_hyphen_values = true)]
+        tilt: Option<f64>,
+        /// Zoom ratio delta.
+        #[arg(long, allow_hyphen_values = true)]
+        zoom: Option<f64>,
+        /// Roll trim delta in degrees.
+        #[arg(long, allow_hyphen_values = true)]
+        roll: Option<f64>,
+        /// VISCA pan/tilt speed (1..=24, default 12).
+        #[arg(long, default_value_t = 12)]
+        speed: u8,
+    },
+    /// Save the current pose to camera slot 0..=2 and set it as boot-up Initial State.
+    SetBootHome {
+        /// Hardware preset slot (0..=2, default 0).
+        #[arg(long, default_value_t = 0)]
+        slot: u8,
+        /// Preset label stored in the camera slot.
+        #[arg(long, default_value = "Home")]
+        name: String,
+    },
+    /// Put the camera into Ethernet soft-hibernate (`POST /camera/sdk/poweroff`).
+    Sleep,
+    /// Wake the camera from Ethernet soft-hibernate (`POST /camera/sdk/poweron`).
+    Wake {
+        /// Optional shot name to recall automatically once un-stow finishes.
+        #[arg(long)]
+        recall: Option<String>,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()?;
+    let store_path = match args.file {
+        Some(p) => p,
+        None => ShotStore::default_path()?,
+    };
 
     match args.cmd {
         Command::List => {
-            let store = load_shots(&args.file)?;
-            if store.shots.is_empty() {
-                println!("No shots saved in {}", args.file.display());
+            let store = ShotStore::open(&store_path)?;
+            if store.shots().is_empty() {
+                println!("No shots saved in {}", store.path().display());
             } else {
-                for (idx, s) in store.shots.iter().enumerate() {
+                for (idx, s) in store.shots().iter().enumerate() {
+                    let joint_str = s
+                        .roll_joint_deg
+                        .map(|j| format!("  x_joint={j:+6.2}°"))
+                        .unwrap_or_default();
                     println!(
-                        "{}. {:<16} pan={:+7.2}°  tilt={:+7.2}°  zoom={:4.2}x  roll_bias={:+5.1}°",
+                        "{}. {:<18} pan={:+7.2}°  tilt={:+7.2}°  zoom={:4.2}x  roll_bias={:+5.1}°{joint_str}",
                         idx + 1,
                         s.name,
                         s.pan_deg,
@@ -290,126 +124,137 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Command::Capture { name } => {
-            let mut visca = ViscaClient::connect(args.ip).await?;
-            let pos = visca.inquire_pan_tilt().await?;
-            let zoom = visca.inquire_zoom().await?;
-            let roll_bias = get_roll_bias(&http, args.ip).await?;
-
-            let shot = Shot {
-                name: name.clone(),
-                pan_deg: (pos.pan_deg() * 1000.0).round() / 1000.0,
-                tilt_deg: (pos.tilt_deg() * 1000.0).round() / 1000.0,
-                zoom: (zoom * 100.0).round() / 100.0,
-                roll_bias: (roll_bias * 10.0).round() / 10.0,
-            };
-
-            let mut store = load_shots(&args.file)?;
-            if let Some(existing) = store.shots.iter_mut().find(|s| s.name == name) {
-                *existing = shot.clone();
-            } else {
-                store.shots.push(shot.clone());
-            }
-            save_shots(&args.file, &store)?;
+        Command::Capture { name, with_image } => {
+            let ctrl = CameraController::connect(args.ip).await?;
+            let shot = ctrl.capture_shot(name, with_image).await?;
+            let mut store = ShotStore::open(&store_path)?;
+            let saved = store.upsert(shot)?;
             println!(
-                "Saved {:?}: pan={:+.3}° tilt={:+.3}° zoom={:.2}x roll_bias={:+.1}°",
-                shot.name, shot.pan_deg, shot.tilt_deg, shot.zoom, shot.roll_bias
+                "Saved {:?} ({}): pan={:+.3}° tilt={:+.3}° zoom={:.2}x roll_bias={:+.1}° roll_joint={:?}",
+                saved.name,
+                saved.id,
+                saved.pan_deg,
+                saved.tilt_deg,
+                saved.zoom,
+                saved.roll_bias,
+                saved.roll_joint_deg
             );
         }
-        Command::Recall { name, speed } => {
-            let store = load_shots(&args.file)?;
+        Command::Recall {
+            name,
+            speed,
+            no_arc,
+            no_roll_trim,
+        } => {
+            let store = ShotStore::open(&store_path)?;
             let shot = store
-                .shots
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(&name))
-                .with_context(|| format!("shot {name:?} not found in {}", args.file.display()))?;
+                .get_by_name(&name)
+                .with_context(|| format!("shot {name:?} not found in {}", store.path().display()))?
+                .clone();
 
-            let t0 = Instant::now();
-            let mut visca = ViscaClient::connect(args.ip).await?;
-
-            let pan_speed = speed.clamp(1, 0x18);
-            let tilt_speed = speed.clamp(1, 0x17);
-            let zoom_raw = (shot.zoom.clamp(1.0, 12.0) * 1000.0).round() as u16;
-            let zoom_cmd = visca::cmd_zoom_direct(zoom_raw);
-
-            // Avoid crossing pan=0 near the -90° gravity pole on forward-tilted mounts,
-            // which can flip the roll motor into its mechanical end-stop.
-            let start = visca.inquire_pan_tilt().await?;
-            let start_pan = start.pan_deg();
-            let start_tilt = start.tilt_deg();
-            let crosses_center = (start_pan < -1.0 && shot.pan_deg > 1.0)
-                || (start_pan > 1.0 && shot.pan_deg < -1.0);
-            let needs_arc = if crosses_center {
-                let frac = (0.0 - start_pan) / (shot.pan_deg - start_pan);
-                let tilt_at_zero = start_tilt + frac * (shot.tilt_deg - start_tilt);
-                tilt_at_zero < -22.0
-            } else {
-                false
+            let ctrl = CameraController::connect(args.ip).await?;
+            let opts = RecallOptions {
+                speed,
+                singularity_arc: !no_arc,
+                roll_encoder_trim: !no_roll_trim,
+                ..RecallOptions::default()
             };
-
-            if needs_arc {
-                let safe_tilt = -15.0;
-                println!(
-                    "  arcing through (pan=0.0°, tilt={safe_tilt:+.1}°) to avoid -90° roll singularity..."
-                );
-                let wp_cmd = visca::cmd_pan_tilt_absolute(
-                    pan_speed,
-                    tilt_speed,
-                    visca::degrees_to_steps(0.0),
-                    visca::degrees_to_steps(safe_tilt),
-                );
-                visca.send_command(&wp_cmd).await?;
-                let wp_deadline = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < wp_deadline {
-                    sleep(Duration::from_millis(60)).await;
-                    let cur = visca.inquire_pan_tilt().await?;
-                    if cur.tilt_deg() >= -20.0 && cur.pan_deg().abs() <= 8.0 {
-                        break;
-                    }
-                }
-            }
-
-            // Send the final pan/tilt command BEFORE zoom: Tail 2 firmware cancels any
-            // in-flight zoom command if a VISCA pan/tilt command arrives after it.
-            let pt_cmd = visca::cmd_pan_tilt_absolute(
-                pan_speed,
-                tilt_speed,
-                visca::degrees_to_steps(shot.pan_deg),
-                visca::degrees_to_steps(shot.tilt_deg),
-            );
-            visca.send_command(&pt_cmd).await?;
-            visca.send_command(&zoom_cmd).await?;
-            // Send roll_bias alongside the final slew so all axes move simultaneously.
-            let _ = put_roll_bias(&http, args.ip, shot.roll_bias).await;
-
-            let settled = wait_pan_tilt_settled(&mut visca, Duration::from_secs(6)).await?;
-            // Wait briefly for optical zoom to finish ramping if pan/tilt finished first.
-            let zoom_deadline = Instant::now() + Duration::from_secs(2);
-            let mut final_zoom = visca.inquire_zoom().await?;
-            while (final_zoom - shot.zoom).abs() > 0.05 && Instant::now() < zoom_deadline {
-                sleep(Duration::from_millis(100)).await;
-                final_zoom = visca.inquire_zoom().await?;
-            }
-            if (final_zoom - shot.zoom).abs() > 0.05 {
-                visca.send_command(&zoom_cmd).await?;
-                sleep(Duration::from_millis(800)).await;
-                final_zoom = visca.inquire_zoom().await?;
-            }
-            let final_roll = ensure_roll_bias(&http, args.ip, shot.roll_bias).await?;
-
+            let report = ctrl.recall_shot(&shot, &opts).await?;
+            let joint_info = match (shot.roll_joint_deg, report.roll_joint_deg) {
+                (Some(t), Some(a)) => format!(
+                    " (x_joint target={t:+.2}° actual={a:+.2}°, trim_steps={})",
+                    report.roll_trim_steps
+                ),
+                _ => String::new(),
+            };
             println!(
-                "Recalled {:?} in {:.0} ms:\n  target: pan={:+.3}° tilt={:+.3}° zoom={:.2}x roll_bias={:+.1}°\n  actual: pan={:+.3}° tilt={:+.3}° zoom={:.2}x roll_bias={:+.1}°",
+                "Recalled {:?} in {:.0} ms (arced={}):\n  target: pan={:+.3}° tilt={:+.3}° zoom={:.2}x roll_bias={:+.1}°\n  actual: pan={:+.3}° tilt={:+.3}° zoom={:.2}x roll_bias={:+.1}°{joint_info}",
                 shot.name,
-                t0.elapsed().as_secs_f64() * 1000.0,
+                report.elapsed.as_secs_f64() * 1000.0,
+                report.arced,
                 shot.pan_deg,
                 shot.tilt_deg,
                 shot.zoom,
                 shot.roll_bias,
-                settled.pan_deg(),
-                settled.tilt_deg(),
-                final_zoom,
-                final_roll
+                report.pan_deg,
+                report.tilt_deg,
+                report.zoom,
+                report.roll_bias
             );
+        }
+        Command::Nudge {
+            pan,
+            tilt,
+            zoom,
+            roll,
+            speed,
+        } => {
+            if pan.is_none() && tilt.is_none() && zoom.is_none() && roll.is_none() {
+                bail!("specify at least one of --pan, --tilt, --zoom, or --roll");
+            }
+            let ctrl = CameraController::connect(args.ip).await?;
+            if let Some(dp) = pan {
+                let pos = ctrl.nudge_pan(dp, speed).await?;
+                println!(
+                    "Nudged pan by {dp:+.2}° -> pan={:+.3}° tilt={:+.3}°",
+                    pos.pan_deg(),
+                    pos.tilt_deg()
+                );
+            }
+            if let Some(dt) = tilt {
+                let pos = ctrl.nudge_tilt(dt, speed).await?;
+                println!(
+                    "Nudged tilt by {dt:+.2}° -> pan={:+.3}° tilt={:+.3}°",
+                    pos.pan_deg(),
+                    pos.tilt_deg()
+                );
+            }
+            if let Some(dz) = zoom {
+                let z = ctrl.nudge_zoom(dz, 6).await?;
+                println!("Nudged zoom by {dz:+.2}x -> zoom={z:.2}x");
+            }
+            if let Some(dr) = roll {
+                let r = ctrl.nudge_roll_bias(dr).await?;
+                println!("Nudged roll_bias by {dr:+.1}° -> roll_bias={r:+.1}°");
+            }
+        }
+        Command::SetBootHome { slot, name } => {
+            let ctrl = CameraController::connect(args.ip).await?;
+            ctrl.set_current_as_boot_home(slot, &name).await?;
+            println!("Saved current pose to slot {slot} ({name:?}) and set as boot Initial State.");
+        }
+        Command::Sleep => {
+            let ctrl = CameraController::connect(args.ip).await?;
+            ctrl.sleep().await?;
+            println!("Camera is now in Ethernet soft-hibernate.");
+        }
+        Command::Wake { recall } => {
+            let http = HttpClient::new(args.ip)?;
+            let telemetry = wake_camera(&http, true).await?;
+            println!(
+                "Camera awake and un-stowed: pan={:+.2}° tilt={:+.2}° roll_joint={:+.2}°",
+                telemetry.z_joint_deg, telemetry.y_joint_deg, telemetry.x_joint_deg
+            );
+            if let Some(name) = recall {
+                let store = ShotStore::open(&store_path)?;
+                let shot = store
+                    .get_by_name(&name)
+                    .with_context(|| {
+                        format!("shot {name:?} not found in {}", store.path().display())
+                    })?
+                    .clone();
+                let ctrl = CameraController::connect(args.ip).await?;
+                let report = ctrl.recall_shot(&shot, &RecallOptions::default()).await?;
+                println!(
+                    "Recalled {:?} in {:.0} ms: pan={:+.2}° tilt={:+.2}° zoom={:.2}x roll_bias={:+.1}°",
+                    shot.name,
+                    report.elapsed.as_secs_f64() * 1000.0,
+                    report.pan_deg,
+                    report.tilt_deg,
+                    report.zoom,
+                    report.roll_bias
+                );
+            }
         }
     }
 

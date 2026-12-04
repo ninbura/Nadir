@@ -1,4 +1,10 @@
-//! Sony VISCA-over-IP framing, packet builders, and reply parsers.
+//! Sony VISCA-over-IP framing, packet builders, reply parsers, and async UDP transport.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use tokio::net::UdpSocket;
+use tokio::time::timeout;
 
 use crate::{Error, Result};
 
@@ -306,6 +312,193 @@ pub fn parse_zoom_position(data: &[u8]) -> Result<u16> {
     decode_u16_nibbles([data[0], data[1], data[2], data[3]])
 }
 
+/// Maximum VISCA pan speed byte (`0x18` = 24).
+pub const MAX_PAN_SPEED: u8 = 0x18;
+/// Maximum VISCA tilt speed byte (`0x17` = 23).
+pub const MAX_TILT_SPEED: u8 = 0x17;
+
+/// Async Sony VISCA-over-IP UDP transport.
+#[derive(Debug)]
+pub struct ViscaTransport {
+    sock: UdpSocket,
+    seq: u32,
+}
+
+impl ViscaTransport {
+    /// Connect to the camera's default VISCA-over-IP port (`52381`) and reset sequence to 0.
+    pub async fn connect(ip: IpAddr) -> Result<Self> {
+        Self::connect_addr(SocketAddr::new(ip, DEFAULT_PORT)).await
+    }
+
+    /// Connect to an explicit VISCA-over-IP socket address and reset sequence to 0.
+    pub async fn connect_addr(addr: SocketAddr) -> Result<Self> {
+        let bind_addr = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let sock = UdpSocket::bind(bind_addr)
+            .await
+            .map_err(|source| Error::Io {
+                context: "binding local VISCA UDP socket".to_owned(),
+                source,
+            })?;
+        sock.connect(addr).await.map_err(|source| Error::Io {
+            context: format!("connecting VISCA UDP socket to {addr}"),
+            source,
+        })?;
+        let mut transport = Self { sock, seq: 0 };
+        transport.reset_sequence().await?;
+        Ok(transport)
+    }
+
+    /// Send the Sony VISCA sequence-reset control packet (`0x0200`) and resync to seq 1.
+    pub async fn reset_sequence(&mut self) -> Result<()> {
+        let frame = Frame::encode(PayloadType::ControlCommand, 0, &RESET_SEQUENCE_PAYLOAD)?;
+        self.sock.send(&frame).await.map_err(|source| Error::Io {
+            context: "sending VISCA sequence reset".to_owned(),
+            source,
+        })?;
+        let mut buf = [0u8; 256];
+        // Best-effort drain of the 0x0201 reply; some mocks or busy cameras may drop it.
+        let _ = timeout(Duration::from_millis(500), self.sock.recv(&mut buf)).await;
+        self.seq = 1;
+        Ok(())
+    }
+
+    fn next_seq(&mut self) -> u32 {
+        let s = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
+        }
+        s
+    }
+
+    async fn send_inquiry(&mut self, payload: &[u8], what: &str) -> Result<Vec<u8>> {
+        let seq = self.next_seq();
+        let frame = Frame::encode(PayloadType::Inquiry, seq, payload)?;
+        self.sock.send(&frame).await.map_err(|source| Error::Io {
+            context: format!("sending VISCA {what} inquiry"),
+            source,
+        })?;
+        let mut buf = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Error::Timeout(format!("VISCA {what} inquiry")));
+            }
+            let n = timeout(rem, self.sock.recv(&mut buf))
+                .await
+                .map_err(|_| Error::Timeout(format!("VISCA {what} inquiry")))?
+                .map_err(|source| Error::Io {
+                    context: format!("receiving VISCA {what} inquiry reply"),
+                    source,
+                })?;
+            let decoded = Frame::decode(&buf[..n])?;
+            if decoded.sequence != seq {
+                continue;
+            }
+            match Reply::parse(&decoded.payload)? {
+                Reply::InquiryData(data) => return Ok(data),
+                Reply::Error { code, .. } => {
+                    return Err(Error::ViscaReply {
+                        code,
+                        meaning: Reply::error_meaning(code),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Send a raw VISCA command and wait for its `Completion` (or `Error`) reply.
+    ///
+    /// Note: Tail 2 firmware sends `Completion` (`90 51 FF`) ~10 ms after receiving a
+    /// pan/tilt move — well before physical motion finishes. Callers that need arrival
+    /// confirmation must poll [`Self::inquire_pan_tilt`] until settled.
+    pub async fn send_command(&mut self, payload: &[u8], what: &str) -> Result<()> {
+        let seq = self.next_seq();
+        let frame = Frame::encode(PayloadType::Command, seq, payload)?;
+        self.sock.send(&frame).await.map_err(|source| Error::Io {
+            context: format!("sending VISCA {what} command"),
+            source,
+        })?;
+        let mut buf = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Error::Timeout(format!("VISCA {what} completion")));
+            }
+            let n = timeout(rem, self.sock.recv(&mut buf))
+                .await
+                .map_err(|_| Error::Timeout(format!("VISCA {what} completion")))?
+                .map_err(|source| Error::Io {
+                    context: format!("receiving VISCA {what} reply"),
+                    source,
+                })?;
+            let decoded = Frame::decode(&buf[..n])?;
+            if decoded.sequence != seq {
+                continue;
+            }
+            match Reply::parse(&decoded.payload)? {
+                Reply::Completion { .. } => return Ok(()),
+                Reply::Error { code, .. } => {
+                    return Err(Error::ViscaReply {
+                        code,
+                        meaning: Reply::error_meaning(code),
+                    });
+                }
+                Reply::Ack { .. } | Reply::InquiryData(_) | Reply::NetworkChange => {}
+            }
+        }
+    }
+
+    /// Query the current pan/tilt position (`81 09 06 12 FF`).
+    pub async fn inquire_pan_tilt(&mut self) -> Result<PanTiltPosition> {
+        let data = self.send_inquiry(&INQ_PAN_TILT_POS, "pan/tilt").await?;
+        parse_pan_tilt_position(&data)
+    }
+
+    /// Query the current zoom ratio (`81 09 04 47 FF`), returning e.g. `2.3` for `2.30x`.
+    pub async fn inquire_zoom(&mut self) -> Result<f64> {
+        let data = self.send_inquiry(&INQ_ZOOM_POS, "zoom").await?;
+        let raw = parse_zoom_position(&data)?;
+        Ok(f64::from(raw) / 1000.0)
+    }
+
+    /// Command an absolute pan/tilt move in degrees at `speed` (`1..=24`, tilt clamped to `23`).
+    pub async fn move_pan_tilt_absolute(
+        &mut self,
+        pan_deg: f64,
+        tilt_deg: f64,
+        speed: u8,
+    ) -> Result<()> {
+        let pan_speed = speed.clamp(1, MAX_PAN_SPEED);
+        let tilt_speed = speed.clamp(1, MAX_TILT_SPEED);
+        let cmd = cmd_pan_tilt_absolute(
+            pan_speed,
+            tilt_speed,
+            degrees_to_steps(pan_deg),
+            degrees_to_steps(tilt_deg),
+        );
+        self.send_command(&cmd, "pan/tilt absolute").await
+    }
+
+    /// Command a direct zoom position (`1.0..=12.0`).
+    ///
+    /// Note: on Tail 2 firmware, any VISCA pan/tilt command sent *after* this call
+    /// cancels the zoom move. Always send pan/tilt first, then zoom.
+    pub async fn set_zoom_direct(&mut self, ratio: f64) -> Result<()> {
+        let clamped = ratio.clamp(1.0, 12.0);
+        let raw = (clamped * 1000.0).round() as u16;
+        let cmd = cmd_zoom_direct(raw);
+        self.send_command(&cmd, "zoom direct").await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +602,53 @@ mod tests {
         let z = cmd_zoom_direct(2500);
         assert_eq!(z, [0x81, 0x01, 0x04, 0x47, 0x00, 0x09, 0x0C, 0x04, 0xFF]);
         assert_eq!(parse_zoom_position(&z[4..8]).unwrap(), 2500);
+    }
+
+    #[tokio::test]
+    async fn visca_transport_loopback_roundtrip_and_stale_seq_filter() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            // 1. Sequence reset
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let req = Frame::decode(&buf[..n]).unwrap();
+            assert_eq!(req.payload_type, PayloadType::ControlCommand);
+            let reply = Frame::encode(PayloadType::ControlReply, 0, &[0x01]).unwrap();
+            server.send_to(&reply, peer).await.unwrap();
+
+            // 2. Pan/tilt inquiry: send a stale seq=999 frame first, then the matching reply
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let req = Frame::decode(&buf[..n]).unwrap();
+            assert_eq!(req.payload_type, PayloadType::Inquiry);
+            let stale = Frame::encode(PayloadType::Reply, 999, &[0x90, 0x41, 0xFF]).unwrap();
+            server.send_to(&stale, peer).await.unwrap();
+            let p = encode_i16_nibbles(degrees_to_steps(15.0));
+            let t = encode_i16_nibbles(degrees_to_steps(-30.0));
+            let payload = [
+                0x90, 0x50, p[0], p[1], p[2], p[3], t[0], t[1], t[2], t[3], 0xFF,
+            ];
+            let reply = Frame::encode(PayloadType::Reply, req.sequence, &payload).unwrap();
+            server.send_to(&reply, peer).await.unwrap();
+
+            // 3. Zoom direct command: Ack then Completion
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let req = Frame::decode(&buf[..n]).unwrap();
+            assert_eq!(req.payload_type, PayloadType::Command);
+            let ack = Frame::encode(PayloadType::Reply, req.sequence, &[0x90, 0x41, 0xFF]).unwrap();
+            let comp =
+                Frame::encode(PayloadType::Reply, req.sequence, &[0x90, 0x51, 0xFF]).unwrap();
+            server.send_to(&ack, peer).await.unwrap();
+            server.send_to(&comp, peer).await.unwrap();
+        });
+
+        let mut client = ViscaTransport::connect_addr(addr).await.unwrap();
+        let pos = client.inquire_pan_tilt().await.unwrap();
+        assert!((pos.pan_deg() - 15.0).abs() < 0.01);
+        assert!((pos.tilt_deg() - (-30.0)).abs() < 0.01);
+        client.set_zoom_direct(2.3).await.unwrap();
+
+        server_task.await.unwrap();
     }
 }

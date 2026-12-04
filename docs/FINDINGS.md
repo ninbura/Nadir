@@ -120,11 +120,11 @@ Slots above 2 work on firmware 7.2.14.1. Nadir still stores unlimited shots in s
 
 ### 9. Concurrent UVC Video Activity
 
-**Not verified on live UVC stream during this run:** the camera reported `usb_mode: 4` and no Tail 2 UVC interface was enumerated on the macOS host at test time. Re-verify network control while an application is actively streaming UVC video from the Tail 2.
+Verified on macOS while `OBSBOT Tail 2 Camera` was enumerated and actively streaming 4K60 UVC over USB-C: VISCA inquiries/moves, HTTP zoom/roll trim, and `poweroff`/`poweron` over Ethernet all operated cleanly with zero interference.
 
-### 10. Gravity Singularity, Roll End-Stop Wrapping, and Zoom Ordering
+### 10. Gravity Singularity, Roll End-Stop Wrapping, Motor-Encoder Roll Trim, and Zoom Ordering
 
-Live multi-shot testing (`examples/shots.rs`) on a forward-tilted inverted overhead mount uncovered three important firmware behaviors:
+Live multi-shot testing (`examples/shots.rs`) on a forward-tilted inverted overhead mount uncovered four important firmware behaviors:
 
 1. **Gravity singularity near `-90°` world pitch (`y_euler_angle`):**
    - The Tail 2 gimbal continuously levels the horizon against gravity (no FPV / roll-lock mode).
@@ -132,15 +132,19 @@ Live multi-shot testing (`examples/shots.rs`) on a forward-tilted inverted overh
 2. **Cross-center roll wrapping into `+135°` mechanical stop:**
    - On a mount tilted ~51° forward, slewing directly between opposite pan sides at steep tilt (`pan +38.3°, tilt -38.7°` -> `pan -27.4°, tilt -43.1°`) swept `(pan = 0°, tilt ≈ -41°)` straight through `-90°` world pitch, flipping the roll motor into its `+135.35°` end-stop (`x_euler_angle = -131.5°`).
    - **Mitigation verified (7/7 transitions):** Passing through a shallower waypoint (`pan = 0°, tilt = -15°`, handing off as soon as `tilt >= -20°` and `|pan| <= 8°`) adds only ~0.35 s, eliminates roll wrapping, and achieved **`0.00°` roll-joint spread** (`-81.68°` on 3/3 recalls from different starting shots; `0.13°` max spread on `x_euler_angle`).
-3. **VISCA pan/tilt cancels in-flight zoom (command ordering):**
+3. **Cold-wake IMU drift & motor-encoder roll lock (`x_joint_angle`):**
+   - At steep downward world pitch (`-73°` to `-81°`), tiny cold-boot MEMS IMU biases (`~0.1°`) are magnified by `1 / cos(pitch)` (`3.4×–6.5×`) into `0.3°–0.6°` visible roll shifts, and large opposite-direction roll slews can add `~0.2°` hysteresis.
+   - `roll_bias` maps cleanly `+1:1` onto the physical roll motor encoder (`x_joint_angle`). Saving `roll_joint_deg` alongside `roll_bias` and running a bounded post-settle trim loop (`0.15°` deadband, clamped to `[-10.0, 10.0]`) cancels cold-wake drift and directional hysteresis down to `0.00°–0.07°` error.
+4. **VISCA pan/tilt cancels in-flight zoom (command ordering):**
    - Sending VISCA direct zoom (`81 01 04 47`) *before* VISCA absolute pan/tilt (`81 01 06 02`) — or sending HTTP `PUT /camera/sdk/ptz/zoom` before VISCA pan/tilt — resulted in firmware cancelling the zoom move (`2.3x -> 2.0x` stayed stuck at `2.3x`).
    - Sending the **final VISCA pan/tilt command first**, followed immediately by VISCA direct zoom and HTTP `PUT /camera/sdk/ptz/rollbias`, executed all four axes simultaneously and hit `2.00x`, `2.60x`, and `2.30x` accurately on the first attempt.
    - Note on HTTP zoom: `PUT /camera/sdk/ptz/zoom` requires both `ratio` and `speed` (`0..=10`); omitting `speed` or passing `>10` returns HTTP 400.
 
-### 11. Remote Hibernate / Wake (`poweroff` / `poweron`)
+### 11. Remote Hibernate / Wake (`poweroff` / `poweron`) and Boot Initial State
 
 - **No Wake-on-LAN (WOL):** After a hard shutdown, the network interface powers off and magic packets do not wake the camera.
 - **HTTP soft-hibernate works over Ethernet:**
   - `POST /camera/sdk/poweroff` (`200 OK`, requires `Content-Length: 0` or lighttpd returns `411`) transitions `power_status` through `REMO_CAMERA_POWER_STATUS_SUSPENDING`, stows the gimbal, and suspends the camera/video pipeline (`GET /camera/sdk/device_info` returns HTTP `405`) while keeping the embedded web server alive (`GET /` continues returning HTTP `200`).
-  - `POST /camera/sdk/poweron` (`200 OK`) wakes the unit over Ethernet: `power_status` reaches `REMO_CAMERA_POWER_STATUS_READY` in ~16–17 s, followed by ~4–5 s for the gimbal's physical un-stow routine. Wait for gimbal velocities to settle (~21 s total) before recalling a shot.
+  - `POST /camera/sdk/poweron` (`200 OK`) wakes the unit over Ethernet: `power_status` reaches `REMO_CAMERA_POWER_STATUS_READY` in ~16–19 s, followed by ~4–5 s for the gimbal's physical un-stow routine. Wait for gimbal velocities to settle (~22–25 s total) before recalling a shot.
+- **Boot Initial State (`asInitialState`):** Calling `PUT /camera/sdk/ptz/preset` with `operation: "asInitialState"` promotes a saved preset slot (`0..=2`) to the boot-up home pose (avoiding factory boot-pose roll-stop wrapping on steeply tilted overhead mounts). Note that firmware resets `roll_bias` to `0.0°` on boot.
 - **OSC `WakeSleep` ignored:** Sending `/OBSBOT/WebCam/General/WakeSleep` (`0` or `0, 0`) to UDP 57110 had no effect on firmware `7.2.14.1`.
