@@ -316,6 +316,30 @@ pub fn parse_zoom_position(data: &[u8]) -> Result<u16> {
 pub const MAX_PAN_SPEED: u8 = 0x18;
 /// Maximum VISCA tilt speed byte (`0x17` = 23).
 pub const MAX_TILT_SPEED: u8 = 0x17;
+/// Mechanical pan limit in degrees on the Tail 2 (`±150°`).
+pub const PAN_LIMIT_DEG: f64 = 150.0;
+/// Mechanical tilt limit in degrees on the Tail 2 (`±90°`).
+pub const TILT_LIMIT_DEG: f64 = 90.0;
+
+/// Validate finite pan/tilt angles within Tail 2 mechanical bounds and convert to VISCA steps.
+pub fn validate_pan_tilt_degrees(pan_deg: f64, tilt_deg: f64) -> Result<(i16, i16)> {
+    if !pan_deg.is_finite() || !tilt_deg.is_finite() {
+        return Err(Error::InvalidParameter(format!(
+            "pan/tilt angles must be finite, got pan={pan_deg}, tilt={tilt_deg}"
+        )));
+    }
+    if !(-PAN_LIMIT_DEG..=PAN_LIMIT_DEG).contains(&pan_deg) {
+        return Err(Error::InvalidParameter(format!(
+            "pan angle {pan_deg:.2}° outside mechanical range [-{PAN_LIMIT_DEG}, {PAN_LIMIT_DEG}]"
+        )));
+    }
+    if !(-TILT_LIMIT_DEG..=TILT_LIMIT_DEG).contains(&tilt_deg) {
+        return Err(Error::InvalidParameter(format!(
+            "tilt angle {tilt_deg:.2}° outside mechanical range [-{TILT_LIMIT_DEG}, {TILT_LIMIT_DEG}]"
+        )));
+    }
+    Ok((degrees_to_steps(pan_deg), degrees_to_steps(tilt_deg)))
+}
 
 /// Async Sony VISCA-over-IP UDP transport.
 #[derive(Debug)]
@@ -376,6 +400,18 @@ impl ViscaTransport {
     }
 
     async fn send_inquiry(&mut self, payload: &[u8], what: &str) -> Result<Vec<u8>> {
+        // Retry once on UDP timeout so a single dropped LAN packet does not abort a recall.
+        for attempt in 0..2 {
+            match self.send_inquiry_once(payload, what).await {
+                Ok(data) => return Ok(data),
+                Err(Error::Timeout(_)) if attempt == 0 => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Timeout(format!("VISCA {what} inquiry")))
+    }
+
+    async fn send_inquiry_once(&mut self, payload: &[u8], what: &str) -> Result<Vec<u8>> {
         let seq = self.next_seq();
         let frame = Frame::encode(PayloadType::Inquiry, seq, payload)?;
         self.sock.send(&frame).await.map_err(|source| Error::Io {
@@ -470,28 +506,31 @@ impl ViscaTransport {
     }
 
     /// Command an absolute pan/tilt move in degrees at `speed` (`1..=24`, tilt clamped to `23`).
+    ///
+    /// Rejects non-finite values and angles outside Tail 2 mechanical bounds (`±150°` pan, `±90°` tilt).
     pub async fn move_pan_tilt_absolute(
         &mut self,
         pan_deg: f64,
         tilt_deg: f64,
         speed: u8,
     ) -> Result<()> {
+        let (pan_steps, tilt_steps) = validate_pan_tilt_degrees(pan_deg, tilt_deg)?;
         let pan_speed = speed.clamp(1, MAX_PAN_SPEED);
         let tilt_speed = speed.clamp(1, MAX_TILT_SPEED);
-        let cmd = cmd_pan_tilt_absolute(
-            pan_speed,
-            tilt_speed,
-            degrees_to_steps(pan_deg),
-            degrees_to_steps(tilt_deg),
-        );
+        let cmd = cmd_pan_tilt_absolute(pan_speed, tilt_speed, pan_steps, tilt_steps);
         self.send_command(&cmd, "pan/tilt absolute").await
     }
 
     /// Command a direct zoom position (`1.0..=12.0`).
     ///
-    /// Note: on Tail 2 firmware, any VISCA pan/tilt command sent *after* this call
-    /// cancels the zoom move. Always send pan/tilt first, then zoom.
+    /// Rejects non-finite values. On Tail 2 firmware, any VISCA pan/tilt command sent *after*
+    /// this call cancels the zoom move — always send pan/tilt first, then zoom.
     pub async fn set_zoom_direct(&mut self, ratio: f64) -> Result<()> {
+        if !ratio.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "zoom ratio must be finite, got {ratio}"
+            )));
+        }
         let clamped = ratio.clamp(1.0, 12.0);
         let raw = (clamped * 1000.0).round() as u16;
         let cmd = cmd_zoom_direct(raw);

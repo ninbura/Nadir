@@ -12,27 +12,34 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::error::{Error, Result};
+use crate::http::format_url_host;
+
+/// Timeout for receiving the next WebSocket frame before treating the link as stale.
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Parsed snapshot from the Tail 2 status WebSocket (`ws://<ip>/ws/`).
+///
+/// Fields are optional so partial frames never fabricate defaults (such as `power_on: true`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     /// Whether the camera daemon reports powered-on / awake state.
-    pub power_on: bool,
+    pub power_on: Option<bool>,
     /// Current global roll trim angle in degrees.
-    pub roll_bias: f64,
+    pub roll_bias: Option<f64>,
     /// Current zoom ratio.
-    pub zoom_ratio: f64,
+    pub zoom_ratio: Option<f64>,
     /// Active focus mode string (e.g. `"afs"`, `"mf"`).
-    pub focus_mode: String,
+    pub focus_mode: Option<String>,
     /// Active AI tracking mode string (e.g. `"none"`).
-    pub ai_mode: String,
+    pub ai_mode: Option<String>,
     /// Active USB mode integer reported by firmware.
-    pub usb_mode: i64,
+    pub usb_mode: Option<i64>,
     /// Preset switching speed (`1..=10`).
-    pub preset_speed: i64,
+    pub preset_speed: Option<i64>,
 }
 
 impl StatusSnapshot {
@@ -42,28 +49,27 @@ impl StatusSnapshot {
             .as_object()
             .ok_or_else(|| Error::WebSocket("expected JSON object from /ws/".to_owned()))?;
         Ok(Self {
-            power_on: obj.get("power_on").and_then(Value::as_bool).unwrap_or(true),
-            roll_bias: obj.get("roll_bias").and_then(Value::as_f64).unwrap_or(0.0),
-            zoom_ratio: obj.get("zoom_ratio").and_then(Value::as_f64).unwrap_or(1.0),
+            power_on: obj.get("power_on").and_then(Value::as_bool),
+            roll_bias: obj.get("roll_bias").and_then(Value::as_f64),
+            zoom_ratio: obj.get("zoom_ratio").and_then(Value::as_f64),
             focus_mode: obj
                 .get("focus_mode")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+                .map(str::to_owned),
             ai_mode: obj
                 .get("ai_mode")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            usb_mode: obj.get("usb_mode").and_then(Value::as_i64).unwrap_or(0),
-            preset_speed: obj.get("preset_speed").and_then(Value::as_i64).unwrap_or(5),
+                .map(str::to_owned),
+            usb_mode: obj.get("usb_mode").and_then(Value::as_i64),
+            preset_speed: obj.get("preset_speed").and_then(Value::as_i64),
         })
     }
 }
 
 /// Handle to a background camera status WebSocket task.
 ///
-/// Dropping this handle cancels the background task.
+/// Publishes `None` whenever disconnected so subscribers never observe stale status.
+/// Dropping this handle aborts the background task.
 pub struct StatusWatcher {
     rx: watch::Receiver<Option<StatusSnapshot>>,
     task: tokio::task::JoinHandle<()>,
@@ -72,7 +78,7 @@ pub struct StatusWatcher {
 impl StatusWatcher {
     /// Spawn a background status WebSocket watcher targeting `ws://<ip>/ws/`.
     pub fn spawn(ip: IpAddr) -> Self {
-        Self::spawn_url(format!("ws://{ip}/ws/"))
+        Self::spawn_url(format!("ws://{}/ws/", format_url_host(ip)))
     }
 
     /// Spawn a background status WebSocket watcher targeting an explicit URL.
@@ -84,26 +90,35 @@ impl StatusWatcher {
                 match tokio_tungstenite::connect_async(&url).await {
                     Ok((mut ws, _)) => {
                         backoff = Duration::from_millis(500);
-                        while let Some(msg) = ws.next().await {
-                            match msg {
-                                Ok(Message::Text(text)) => {
+                        loop {
+                            match timeout(WS_READ_TIMEOUT, ws.next()).await {
+                                Ok(Some(Ok(Message::Text(text)))) => {
                                     if let Ok(val) = serde_json::from_str::<Value>(&text)
                                         && let Ok(snap) = StatusSnapshot::from_json(&val)
                                     {
                                         let _ = tx.send(Some(snap));
                                     }
                                 }
-                                Ok(Message::Close(_)) => break,
-                                Ok(_) => {}
-                                Err(err) => {
+                                Ok(Some(Ok(Message::Close(_))) | None) => break,
+                                Ok(Some(Ok(_))) => {}
+                                Ok(Some(Err(err))) => {
                                     tracing::debug!("camera status ws read error: {err}");
+                                    break;
+                                }
+                                Err(_) => {
+                                    tracing::debug!(
+                                        "camera status ws read timed out; reconnecting"
+                                    );
                                     break;
                                 }
                             }
                         }
+                        // Clear cached status on disconnect so callers never see stale power_on.
+                        let _ = tx.send(None);
                     }
                     Err(err) => {
                         tracing::debug!("camera status ws connect error ({url}): {err}");
+                        let _ = tx.send(None);
                     }
                 }
                 if tx.is_closed() {
@@ -116,7 +131,7 @@ impl StatusWatcher {
         Self { rx, task }
     }
 
-    /// Return the latest received status snapshot, if any.
+    /// Return the latest received status snapshot, or `None` when disconnected.
     pub fn latest(&self) -> Option<StatusSnapshot> {
         self.rx.borrow().clone()
     }
@@ -139,7 +154,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_status_snapshot_fields() {
+    fn parses_status_snapshot_fields_and_preserves_missing_as_none() {
         let payload = json!({
             "power_on": true,
             "roll_bias": -9.0,
@@ -150,12 +165,17 @@ mod tests {
             "preset_speed": 5
         });
         let snap = StatusSnapshot::from_json(&payload).unwrap();
-        assert!(snap.power_on);
-        assert_eq!(snap.roll_bias, -9.0);
-        assert_eq!(snap.zoom_ratio, 2.3);
-        assert_eq!(snap.focus_mode, "afs");
-        assert_eq!(snap.ai_mode, "none");
-        assert_eq!(snap.usb_mode, 4);
+        assert_eq!(snap.power_on, Some(true));
+        assert_eq!(snap.roll_bias, Some(-9.0));
+        assert_eq!(snap.zoom_ratio, Some(2.3));
+        assert_eq!(snap.focus_mode.as_deref(), Some("afs"));
+        assert_eq!(snap.ai_mode.as_deref(), Some("none"));
+        assert_eq!(snap.usb_mode, Some(4));
+
+        // Partial message must not fabricate power_on = true.
+        let partial = StatusSnapshot::from_json(&json!({ "zoom_ratio": 2.0 })).unwrap();
+        assert_eq!(partial.power_on, None);
+        assert_eq!(partial.zoom_ratio, Some(2.0));
     }
 
     #[test]

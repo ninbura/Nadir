@@ -124,7 +124,7 @@ impl Config {
         Ok(())
     }
 
-    /// Save configuration to `path` as TOML (creating parent directories if needed).
+    /// Save configuration to `path` atomically as TOML (creating parent directories if needed).
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -138,10 +138,30 @@ impl Config {
             context: "serializing config".to_owned(),
             message: err.to_string(),
         })?;
-        std::fs::write(path, text).map_err(|source| Error::Io {
-            context: format!("writing config {}", path.display()),
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.toml"),
+            Uuid::new_v4()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, text).map_err(|source| Error::Io {
+            context: format!("writing temporary config {}", tmp_path.display()),
             source,
-        })
+        })?;
+        if let Err(source) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(Error::Io {
+                context: format!(
+                    "replacing config {} from {}",
+                    path.display(),
+                    tmp_path.display()
+                ),
+                source,
+            });
+        }
+        Ok(())
     }
 }
 

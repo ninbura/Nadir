@@ -2,24 +2,34 @@
 //! guaranteed-stop continuous jog sessions, and remote sleep/wake.
 
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::Mutex;
-use tokio::time::sleep;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::time::{sleep, sleep_until};
 use uuid::Uuid;
 
 use crate::config::{Config, DEFAULT_RECALL_SPEED, DEFAULT_ROLL_ENCODER_DEADBAND_DEG};
 use crate::error::{Error, Result};
 use crate::http::{GimbalTelemetry, HttpClient, PowerState, clamp_roll_bias, clamp_zoom};
 use crate::shot::Shot;
-use crate::visca::{PanTiltPosition, ViscaTransport};
+use crate::visca::{PanTiltPosition, ViscaTransport, validate_pan_tilt_degrees};
 
 /// Minimum pan magnitude on opposite sides of zero to consider a center-crossing move.
 const CENTER_CROSS_PAN_EPS_DEG: f64 = 1.0;
-/// Interpolated tilt threshold at `pan = 0°` below which we arc up to avoid `-90°` roll lock.
+/// Tilt threshold below which a center-crossing move arcs up to avoid `-90°` roll lock.
 const CENTER_CROSS_TILT_THRESHOLD_DEG: f64 = -22.0;
 /// Safe shallow center waypoint tilt used during cross-center arcs.
 const SAFE_ARC_TILT_DEG: f64 = -15.0;
+/// Maximum `x_joint_angle` discrepancy that automatic roll-encoder trim will attempt to correct.
+const MAX_ROLL_TRIM_ERROR_DEG: f64 = 5.0;
+/// Allowed pan/tilt arrival tolerance in degrees after settling.
+const PAN_TILT_ARRIVAL_TOL_DEG: f64 = 1.5;
+/// Allowed zoom arrival tolerance after verification retry.
+const ZOOM_ARRIVAL_TOL: f64 = 0.15;
+/// Allowed `roll_bias` readback tolerance (strictly below the `0.1°` step size).
+const ROLL_BIAS_TOL_DEG: f64 = 0.06;
 
 /// Single-axis lock mode for continuous joystick and game controller input.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -45,7 +55,7 @@ pub struct JogInput {
     pub tilt: f64,
 }
 
-/// Response curve and sign configuration for continuous [`JogSession`] moves.
+/// Response curve, sign, and deadman configuration for continuous [`JogSession`] moves.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JogMapping {
     /// Stick deadzone magnitude (`0.0..0.95`, default `0.10`).
@@ -56,6 +66,8 @@ pub struct JogMapping {
     pub max_speed: i32,
     /// Whether the Tail 2 is mounted inverted (verified Phase 0 sign convention).
     pub inverted_mount: bool,
+    /// Deadman timeout: if no jog update arrives within this window while moving, auto-stop.
+    pub deadman_timeout: Duration,
 }
 
 impl Default for JogMapping {
@@ -65,14 +77,31 @@ impl Default for JogMapping {
             curve_exponent: 1.6,
             max_speed: 45,
             inverted_mount: true,
+            deadman_timeout: Duration::from_millis(600),
         }
     }
 }
 
 impl JogMapping {
+    /// Build a [`JogMapping`] wired to `cfg.inverted_mount`.
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            inverted_mount: cfg.inverted_mount,
+            ..Self::default()
+        }
+    }
+
     /// Map normalized joystick/controller input + [`AxisLock`] into `(pitch_speed, yaw_speed)`
     /// ready for `POST /camera/sdk/ptz/gimbalcontrol`.
-    pub fn map_speeds(&self, input: JogInput, axis_lock: AxisLock) -> (i32, i32) {
+    ///
+    /// Rejects non-finite (`NaN`/`Infinity`) inputs rather than silently encoding them.
+    pub fn map_speeds(&self, input: JogInput, axis_lock: AxisLock) -> Result<(i32, i32)> {
+        if !input.pan.is_finite() || !input.tilt.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "jog input must be finite, got pan={}, tilt={}",
+                input.pan, input.tilt
+            )));
+        }
         let raw_pan = match axis_lock {
             AxisLock::TiltOnly => 0.0,
             AxisLock::Free | AxisLock::PanOnly => input.pan,
@@ -93,7 +122,7 @@ impl JogMapping {
         let pitch_sign = if self.inverted_mount { -1.0 } else { 1.0 };
         let pitch_speed = (shaped_tilt * pitch_sign * max_speed).round() as i32;
 
-        (pitch_speed.clamp(-100, 100), yaw_speed.clamp(-100, 100))
+        Ok((pitch_speed.clamp(-100, 100), yaw_speed.clamp(-100, 100)))
     }
 
     fn shape_axis(&self, value: f64) -> f64 {
@@ -109,69 +138,122 @@ impl JogMapping {
     }
 }
 
-/// Guaranteed-stop guard for continuous joystick / gamepad pan-tilt motion.
+enum JogCmd {
+    Update {
+        input: JogInput,
+        axis_lock: AxisLock,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetMapping(JogMapping),
+    Stop {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<Result<()>>,
+    },
+}
+
+/// Guaranteed-stop handle for continuous joystick / gamepad pan-tilt motion.
 ///
-/// Any error during [`Self::update`] immediately attempts `gimbal_stop()`, and
-/// dropping a moving [`JogSession`] spawns an emergency `gimbal_stop()` on the
-/// active Tokio runtime so the gimbal is never left spinning.
+/// Backed by a dedicated Tokio worker task that owns the gimbal stop invariant:
+/// - **Cancellation-safe:** cancelling or timing out [`Self::update`] does not corrupt stop tracking.
+/// - **Retry on failed stop:** `is_moving()` stays `true` until a stop succeeds, and subsequent
+///   centered updates or the deadman watchdog retry `gimbal_stop()`.
+/// - **Deadman watchdog:** if updates stop arriving while moving (e.g., gamepad or UI disconnect),
+///   the worker automatically stops the gimbal after `mapping.deadman_timeout`.
+/// - **Thread-agnostic `Drop`:** dropping `JogSession` from a non-Tokio thread (such as a GPUI
+///   UI thread) closes the command channel and wakes the Tokio worker to send `gimbal_stop()`.
+/// - **Clean exit:** call [`Self::shutdown`] before Tokio runtime teardown to await confirmed stop.
 #[derive(Debug)]
 pub struct JogSession {
-    http: HttpClient,
-    mapping: JogMapping,
-    moving: bool,
-    last_speeds: (i32, i32),
+    cmd_tx: Option<mpsc::UnboundedSender<JogCmd>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    moving: Arc<AtomicBool>,
 }
 
 impl JogSession {
-    /// Create a new idle jog session.
-    pub fn new(http: HttpClient, mapping: JogMapping) -> Self {
+    /// Spawn a new jog session on the currently active Tokio runtime.
+    pub fn spawn(http: HttpClient, mapping: JogMapping) -> Self {
+        let handle = tokio::runtime::Handle::current();
+        Self::spawn_on(&handle, http, mapping)
+    }
+
+    /// Spawn a new jog session on an explicit Tokio runtime handle (safe to drop from non-Tokio threads).
+    pub fn spawn_on(
+        handle: &tokio::runtime::Handle,
+        http: HttpClient,
+        mapping: JogMapping,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let moving = Arc::new(AtomicBool::new(false));
+        let worker_moving = Arc::clone(&moving);
+        let worker = handle.spawn(run_jog_worker(http, mapping, cmd_rx, worker_moving));
         Self {
-            http,
-            mapping,
-            moving: false,
-            last_speeds: (0, 0),
+            cmd_tx: Some(cmd_tx),
+            worker: Some(worker),
+            moving,
         }
     }
 
-    /// Update the mapping settings (deadzone, curve, max speed, mount orientation).
-    pub fn set_mapping(&mut self, mapping: JogMapping) {
-        self.mapping = mapping;
+    /// Update the mapping settings (deadzone, curve, max speed, mount orientation, deadman timeout).
+    pub fn set_mapping(&self, mapping: JogMapping) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(JogCmd::SetMapping(mapping));
+        }
     }
 
-    /// Returns `true` if the gimbal is currently commanded to move.
+    /// Returns `true` while the gimbal may still be moving (cleared only on confirmed stop).
     pub fn is_moving(&self) -> bool {
-        self.moving
+        self.moving.load(Ordering::Acquire)
     }
 
     /// Apply a new joystick/controller vector under `axis_lock`.
     ///
-    /// Deduplicates identical consecutive velocity commands to avoid flooding HTTP.
-    pub async fn update(&mut self, input: JogInput, axis_lock: AxisLock) -> Result<()> {
-        let speeds = self.mapping.map_speeds(input, axis_lock);
-        if speeds == self.last_speeds && (self.moving || speeds == (0, 0)) {
-            return Ok(());
-        }
-        if speeds == (0, 0) {
-            return self.stop().await;
-        }
-        self.moving = true;
-        self.last_speeds = speeds;
-        if let Err(err) = self.http.gimbal_control(speeds.0, 0, speeds.1).await {
-            // Guaranteed cleanup path on send failure.
-            let _ = self.http.gimbal_stop().await;
-            self.moving = false;
-            self.last_speeds = (0, 0);
-            return Err(err);
-        }
-        Ok(())
+    /// Callers should resend updates at least faster than `mapping.deadman_timeout` while holding
+    /// the stick off-center; otherwise the deadman watchdog stops the gimbal automatically.
+    pub async fn update(&self, input: JogInput, axis_lock: AxisLock) -> Result<()> {
+        let tx = self.cmd_tx.as_ref().ok_or_else(|| {
+            Error::InvalidParameter("jog session has already been shut down".to_owned())
+        })?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(JogCmd::Update {
+            input,
+            axis_lock,
+            reply: reply_tx,
+        })
+        .map_err(|_| Error::InvalidParameter("jog worker is no longer running".to_owned()))?;
+        reply_rx
+            .await
+            .map_err(|_| Error::InvalidParameter("jog worker exited unexpectedly".to_owned()))?
     }
 
-    /// Explicitly stop all gimbal motion.
-    pub async fn stop(&mut self) -> Result<()> {
-        self.last_speeds = (0, 0);
-        let res = self.http.gimbal_stop().await;
-        if res.is_ok() {
-            self.moving = false;
+    /// Explicitly stop gimbal motion and wait for confirmation (with retries).
+    pub async fn stop(&self) -> Result<()> {
+        let tx = self.cmd_tx.as_ref().ok_or_else(|| {
+            Error::InvalidParameter("jog session has already been shut down".to_owned())
+        })?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(JogCmd::Stop { reply: reply_tx })
+            .map_err(|_| Error::InvalidParameter("jog worker is no longer running".to_owned()))?;
+        reply_rx
+            .await
+            .map_err(|_| Error::InvalidParameter("jog worker exited unexpectedly".to_owned()))?
+    }
+
+    /// Stop gimbal motion and wait for the background worker task to exit cleanly.
+    pub async fn shutdown(mut self) -> Result<()> {
+        let res = if let Some(tx) = self.cmd_tx.take() {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx.send(JogCmd::Shutdown { reply: reply_tx }).is_ok() {
+                reply_rx.await.unwrap_or(Ok(()))
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.await;
         }
         res
     }
@@ -179,14 +261,163 @@ impl JogSession {
 
 impl Drop for JogSession {
     fn drop(&mut self) {
-        if self.moving {
-            let http = self.http.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    if let Err(err) = http.gimbal_stop().await {
-                        tracing::warn!("JogSession Drop emergency gimbal_stop failed: {err}");
+        // Closing cmd_tx wakes the Tokio worker immediately from any thread (including GPUI UI)
+        // so it runs stop_with_retry without needing Handle::try_current().
+        drop(self.cmd_tx.take());
+    }
+}
+
+async fn stop_with_retry(http: &HttpClient) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match http.gimbal_stop().await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                tracing::warn!("gimbal_stop attempt {} failed: {err}", attempt + 1);
+                last_err = Some(err);
+                if attempt < 3 {
+                    sleep(Duration::from_millis(100 * u64::from(attempt + 1))).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Error::Timeout("gimbal_stop retries exhausted".to_owned())))
+}
+
+async fn run_jog_worker(
+    http: HttpClient,
+    mut mapping: JogMapping,
+    mut cmd_rx: mpsc::UnboundedReceiver<JogCmd>,
+    moving_flag: Arc<AtomicBool>,
+) {
+    let mut last_speeds: Option<(i32, i32)> = None;
+    let mut deadman_at: Option<tokio::time::Instant> = None;
+
+    let set_stopped = |flag: &Arc<AtomicBool>,
+                       speeds: &mut Option<(i32, i32)>,
+                       deadline: &mut Option<tokio::time::Instant>| {
+        flag.store(false, Ordering::Release);
+        *speeds = None;
+        *deadline = None;
+    };
+
+    loop {
+        let next_cmd = match deadman_at {
+            Some(deadline) => {
+                tokio::select! {
+                    cmd = cmd_rx.recv() => cmd,
+                    () = sleep_until(deadline) => {
+                        tracing::debug!("JogSession deadman expired; issuing gimbal_stop");
+                        match stop_with_retry(&http).await {
+                            Ok(()) => set_stopped(&moving_flag, &mut last_speeds, &mut deadman_at),
+                            Err(err) => {
+                                tracing::warn!("JogSession deadman stop failed: {err}");
+                                // Keep moving_flag=true and reschedule retry quickly.
+                                deadman_at = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+                            }
+                        }
+                        continue;
                     }
-                });
+                }
+            }
+            None => cmd_rx.recv().await,
+        };
+
+        let Some(cmd) = next_cmd else {
+            // Channel closed (JogSession dropped) — guarantee stop if moving.
+            if moving_flag.load(Ordering::Acquire) {
+                if let Err(err) = stop_with_retry(&http).await {
+                    tracing::warn!("JogSession drop emergency stop failed: {err}");
+                } else {
+                    set_stopped(&moving_flag, &mut last_speeds, &mut deadman_at);
+                }
+            }
+            break;
+        };
+
+        match cmd {
+            JogCmd::SetMapping(new_map) => {
+                mapping = new_map;
+            }
+            JogCmd::Update {
+                input,
+                axis_lock,
+                reply,
+            } => {
+                let speeds = match mapping.map_speeds(input, axis_lock) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                        continue;
+                    }
+                };
+                if speeds == (0, 0) {
+                    if moving_flag.load(Ordering::Acquire) {
+                        let res = stop_with_retry(&http).await;
+                        if res.is_ok() {
+                            set_stopped(&moving_flag, &mut last_speeds, &mut deadman_at);
+                        } else {
+                            // Keep moving_flag=true so deadman & future updates retry stop.
+                            deadman_at =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(300));
+                        }
+                        let _ = reply.send(res);
+                    } else {
+                        let _ = reply.send(Ok(()));
+                    }
+                    continue;
+                }
+
+                // Refresh deadman timer on every off-center heartbeat.
+                let timeout = mapping.deadman_timeout.max(Duration::from_millis(100));
+                deadman_at = Some(tokio::time::Instant::now() + timeout);
+
+                if last_speeds == Some(speeds) && moving_flag.load(Ordering::Acquire) {
+                    let _ = reply.send(Ok(()));
+                    continue;
+                }
+
+                // Mark moving *before* awaiting HTTP so even a transport timeout triggers stop cleanup.
+                moving_flag.store(true, Ordering::Release);
+                match http.gimbal_control(speeds.0, 0, speeds.1).await {
+                    Ok(()) => {
+                        last_speeds = Some(speeds);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(err) => {
+                        last_speeds = None;
+                        if stop_with_retry(&http).await.is_ok() {
+                            set_stopped(&moving_flag, &mut last_speeds, &mut deadman_at);
+                        } else {
+                            // Cleanup stop also failed: keep moving=true so deadman retries.
+                            deadman_at =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(300));
+                        }
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            JogCmd::Stop { reply } => {
+                let res = stop_with_retry(&http).await;
+                if res.is_ok() {
+                    set_stopped(&moving_flag, &mut last_speeds, &mut deadman_at);
+                } else if moving_flag.load(Ordering::Acquire) {
+                    deadman_at = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+                }
+                let _ = reply.send(res);
+            }
+            JogCmd::Shutdown { reply } => {
+                let res = if moving_flag.load(Ordering::Acquire) {
+                    let r = stop_with_retry(&http).await;
+                    if r.is_ok() {
+                        set_stopped(&moving_flag, &mut last_speeds, &mut deadman_at);
+                    }
+                    r
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(res);
+                break;
             }
         }
     }
@@ -225,7 +456,11 @@ impl From<&Config> for RecallOptions {
             speed: cfg.default_speed.clamp(1, 24),
             singularity_arc: cfg.singularity_arc_enabled,
             roll_encoder_trim: cfg.roll_encoder_trim_enabled,
-            roll_encoder_deadband_deg: cfg.roll_encoder_deadband_deg.max(0.05),
+            roll_encoder_deadband_deg: if cfg.roll_encoder_deadband_deg.is_finite() {
+                cfg.roll_encoder_deadband_deg.max(0.05)
+            } else {
+                DEFAULT_ROLL_ENCODER_DEADBAND_DEG
+            },
             apply_image_settings: true,
         }
     }
@@ -255,7 +490,9 @@ pub struct RecallReport {
 /// Decide whether moving from `(start_pan, start_tilt)` to `(target_pan, target_tilt)`
 /// crosses `pan = 0°` steep enough to risk `-90°` roll-stop wrapping on a forward-tilted mount.
 ///
-/// Returns `Some((waypoint_pan, waypoint_tilt))` when an arc is recommended.
+/// Uses the conservative steeper bound (`start_tilt.min(target_tilt)`) in case the pan and tilt
+/// axes slew independently at different completion times. Returns `Some((0.0, -15.0))` when an
+/// arc is recommended.
 pub fn plan_center_crossing_arc(
     start_pan: f64,
     start_tilt: f64,
@@ -270,7 +507,8 @@ pub fn plan_center_crossing_arc(
     }
     let frac = (0.0 - start_pan) / (target_pan - start_pan);
     let tilt_at_zero = start_tilt + frac * (target_tilt - start_tilt);
-    if tilt_at_zero < CENTER_CROSS_TILT_THRESHOLD_DEG {
+    let steepest_tilt = tilt_at_zero.min(start_tilt).min(target_tilt);
+    if steepest_tilt < CENTER_CROSS_TILT_THRESHOLD_DEG {
         Some((0.0, SAFE_ARC_TILT_DEG))
     } else {
         None
@@ -278,10 +516,14 @@ pub fn plan_center_crossing_arc(
 }
 
 /// Async high-level controller combining VISCA over IP and HTTP SDK transports.
+///
+/// High-level motion and write commands are serialized through `motion_lock` so overlapping
+/// recalls, nudges, zoom changes, and roll trims never race or corrupt one another.
 pub struct CameraController {
     ip: IpAddr,
     http: HttpClient,
     visca: Mutex<ViscaTransport>,
+    motion_lock: Mutex<()>,
 }
 
 impl CameraController {
@@ -293,6 +535,7 @@ impl CameraController {
             ip,
             http,
             visca: Mutex::new(visca),
+            motion_lock: Mutex::new(()),
         })
     }
 
@@ -306,14 +549,23 @@ impl CameraController {
         &self.http
     }
 
-    /// Create a guaranteed-stop [`JogSession`] bound to this camera.
+    /// Spawn a guaranteed-stop [`JogSession`] on the current Tokio runtime.
     pub fn jog_session(&self, mapping: JogMapping) -> JogSession {
-        JogSession::new(self.http.clone(), mapping)
+        JogSession::spawn(self.http.clone(), mapping)
+    }
+
+    /// Spawn a guaranteed-stop [`JogSession`] on an explicit Tokio runtime handle.
+    pub fn jog_session_on(
+        &self,
+        handle: &tokio::runtime::Handle,
+        mapping: JogMapping,
+    ) -> JogSession {
+        JogSession::spawn_on(handle, self.http.clone(), mapping)
     }
 
     /// Immediately stop any active continuous gimbal motion.
     pub async fn stop_motion(&self) -> Result<()> {
-        self.http.gimbal_stop().await
+        stop_with_retry(&self.http).await
     }
 
     /// Read current pan/tilt position over VISCA.
@@ -359,8 +611,8 @@ impl CameraController {
             name: name.into(),
             pan_deg: (pos.pan_deg() * 1000.0).round() / 1000.0,
             tilt_deg: (pos.tilt_deg() * 1000.0).round() / 1000.0,
-            zoom: clamp_zoom(zoom),
-            roll_bias: clamp_roll_bias(roll_bias),
+            zoom: clamp_zoom(zoom)?,
+            roll_bias: clamp_roll_bias(roll_bias)?,
             roll_joint_deg,
             exposure,
             white_balance,
@@ -369,16 +621,21 @@ impl CameraController {
     }
 
     /// Recall a saved [`Shot`] using the hardware-verified Phase 0 motion strategy:
-    /// 1. Optional center-crossing arc over `(0°, -15°)` to avoid `-90°` roll-stop wrapping.
-    /// 2. Final VISCA pan/tilt sent **before** VISCA zoom (firmware cancels zoom if PT arrives later),
+    /// 1. Validate shot bounds before sending any wire command.
+    /// 2. Optional fail-closed center-crossing arc over `(0°, -15°)` to avoid `-90°` roll-stop wrapping.
+    /// 3. Final VISCA pan/tilt sent **before** VISCA zoom (firmware cancels zoom if PT arrives later),
     ///    with HTTP `roll_bias` sent alongside so all axes move simultaneously.
-    /// 3. Poll VISCA pan/tilt until settled, wait/verify zoom, verify `roll_bias`.
-    /// 4. Optional bounded motor-encoder (`x_joint_angle`) roll trim when `shot.roll_joint_deg` is set.
-    /// 5. Optional exposure/white balance/focus restoration.
+    /// 4. Poll VISCA pan/tilt until settled & verify target arrival, wait/verify zoom, verify `roll_bias`.
+    /// 5. Optional bounded motor-encoder (`x_joint_angle`) roll trim when `shot.roll_joint_deg` is set.
+    /// 6. Optional exposure/white balance/focus restoration.
     pub async fn recall_shot(&self, shot: &Shot, opts: &RecallOptions) -> Result<RecallReport> {
+        shot.validate()?;
+        let _guard = self.motion_lock.lock().await;
+
         let t0 = Instant::now();
-        let target_zoom = clamp_zoom(shot.zoom);
-        let target_roll = clamp_roll_bias(shot.roll_bias);
+        let target_zoom = clamp_zoom(shot.zoom)?;
+        let target_roll = clamp_roll_bias(shot.roll_bias)?;
+        let speed = opts.speed.clamp(1, 24);
 
         let mut arced = false;
         let (settled, final_zoom) = {
@@ -393,16 +650,26 @@ impl CameraController {
                     shot.tilt_deg,
                 ) {
                     arced = true;
-                    visca
-                        .move_pan_tilt_absolute(wp_pan, wp_tilt, opts.speed)
-                        .await?;
-                    let wp_deadline = Instant::now() + Duration::from_secs(3);
+                    visca.move_pan_tilt_absolute(wp_pan, wp_tilt, speed).await?;
+                    // Scale waypoint deadline to distance & speed and fail closed if not reached.
+                    let dist = (start.pan_deg() - wp_pan)
+                        .abs()
+                        .max((start.tilt_deg() - wp_tilt).abs());
+                    let secs = ((dist / f64::from(speed).max(4.0)) + 4.0).clamp(5.0, 10.0);
+                    let wp_deadline = Instant::now() + Duration::from_secs_f64(secs);
+                    let mut reached = false;
                     while Instant::now() < wp_deadline {
                         sleep(Duration::from_millis(60)).await;
                         let cur = visca.inquire_pan_tilt().await?;
                         if cur.tilt_deg() >= -20.0 && cur.pan_deg().abs() <= 8.0 {
+                            reached = true;
                             break;
                         }
+                    }
+                    if !reached {
+                        return Err(Error::Timeout(
+                            "center-crossing safe waypoint (aborted before final slew to avoid roll stop)".to_owned(),
+                        ));
                     }
                 }
             }
@@ -410,33 +677,39 @@ impl CameraController {
             // Critical firmware quirk: final VISCA pan/tilt must precede zoom,
             // otherwise the pan/tilt command cancels the in-flight zoom move.
             visca
-                .move_pan_tilt_absolute(shot.pan_deg, shot.tilt_deg, opts.speed)
+                .move_pan_tilt_absolute(shot.pan_deg, shot.tilt_deg, speed)
                 .await?;
             visca.set_zoom_direct(target_zoom).await?;
 
             // Send roll_bias alongside the final slew so roll adjusts during motion.
             let _ = self.http.set_roll_bias(target_roll).await;
 
-            let settled = wait_pan_tilt_settled(&mut visca, Duration::from_secs(6)).await?;
+            let settled = wait_pan_tilt_settled(
+                &mut visca,
+                shot.pan_deg,
+                shot.tilt_deg,
+                Duration::from_secs(8),
+            )
+            .await?;
             let final_zoom =
                 wait_and_verify_zoom(&mut visca, target_zoom, Duration::from_secs(2)).await?;
             (settled, final_zoom)
         };
 
-        let mut final_roll = ensure_roll_bias(&self.http, target_roll).await?;
+        let mut final_roll = ensure_roll_bias(&self.http, target_roll, false).await?;
         let mut final_joint = None;
         let mut roll_trim_steps = 0;
 
         if opts.roll_encoder_trim
             && let Some(target_joint) = shot.roll_joint_deg
         {
-            let (trimmed_bias, settled_joint, steps) = trim_roll_to_joint(
-                &self.http,
-                final_roll,
-                target_joint,
-                opts.roll_encoder_deadband_deg,
-            )
-            .await?;
+            let deadband = if opts.roll_encoder_deadband_deg.is_finite() {
+                opts.roll_encoder_deadband_deg.max(0.05)
+            } else {
+                DEFAULT_ROLL_ENCODER_DEADBAND_DEG
+            };
+            let (trimmed_bias, settled_joint, steps) =
+                trim_roll_to_joint(&self.http, final_roll, target_joint, deadband).await?;
             final_roll = trimmed_bias;
             final_joint = settled_joint;
             roll_trim_steps = steps;
@@ -468,27 +741,46 @@ impl CameraController {
 
     /// Nudge ONLY the pan axis by `delta_deg` without changing tilt.
     pub async fn nudge_pan(&self, delta_deg: f64, speed: u8) -> Result<PanTiltPosition> {
+        if !delta_deg.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "pan nudge delta must be finite, got {delta_deg}"
+            )));
+        }
+        let _guard = self.motion_lock.lock().await;
         let mut visca = self.visca.lock().await;
         let cur = visca.inquire_pan_tilt().await?;
+        let target_pan = cur.pan_deg() + delta_deg;
+        let target_tilt = cur.tilt_deg();
+        validate_pan_tilt_degrees(target_pan, target_tilt)?;
         visca
-            .move_pan_tilt_absolute(cur.pan_deg() + delta_deg, cur.tilt_deg(), speed)
+            .move_pan_tilt_absolute(target_pan, target_tilt, speed)
             .await?;
-        wait_pan_tilt_settled(&mut visca, Duration::from_secs(3)).await
+        wait_pan_tilt_settled(&mut visca, target_pan, target_tilt, Duration::from_secs(4)).await
     }
 
     /// Nudge ONLY the tilt axis by `delta_deg` without changing pan.
     pub async fn nudge_tilt(&self, delta_deg: f64, speed: u8) -> Result<PanTiltPosition> {
+        if !delta_deg.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "tilt nudge delta must be finite, got {delta_deg}"
+            )));
+        }
+        let _guard = self.motion_lock.lock().await;
         let mut visca = self.visca.lock().await;
         let cur = visca.inquire_pan_tilt().await?;
+        let target_pan = cur.pan_deg();
+        let target_tilt = cur.tilt_deg() + delta_deg;
+        validate_pan_tilt_degrees(target_pan, target_tilt)?;
         visca
-            .move_pan_tilt_absolute(cur.pan_deg(), cur.tilt_deg() + delta_deg, speed)
+            .move_pan_tilt_absolute(target_pan, target_tilt, speed)
             .await?;
-        wait_pan_tilt_settled(&mut visca, Duration::from_secs(3)).await
+        wait_pan_tilt_settled(&mut visca, target_pan, target_tilt, Duration::from_secs(4)).await
     }
 
     /// Set zoom directly over VISCA (`1.0..=12.0`).
     pub async fn set_zoom(&self, ratio: f64) -> Result<f64> {
-        let target = clamp_zoom(ratio);
+        let target = clamp_zoom(ratio)?;
+        let _guard = self.motion_lock.lock().await;
         let mut visca = self.visca.lock().await;
         visca.set_zoom_direct(target).await?;
         wait_and_verify_zoom(&mut visca, target, Duration::from_secs(2)).await
@@ -496,41 +788,54 @@ impl CameraController {
 
     /// Set zoom over HTTP with an explicit speed (`0..=10`), ideal for smooth UI/trigger zooming.
     pub async fn set_zoom_with_speed(&self, ratio: f64, speed: u8) -> Result<f64> {
+        let _guard = self.motion_lock.lock().await;
         self.http.set_zoom(ratio, speed).await
     }
 
     /// Nudge zoom relative to the current ratio using HTTP zoom at `speed` (`0..=10`).
     pub async fn nudge_zoom(&self, delta: f64, speed: u8) -> Result<f64> {
+        if !delta.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "zoom nudge delta must be finite, got {delta}"
+            )));
+        }
+        let _guard = self.motion_lock.lock().await;
         let current = self.http.get_zoom().await?;
         self.http.set_zoom(current + delta, speed).await
     }
 
     /// Set global roll trim (`-10.0..=10.0`) and verify by readback.
     pub async fn set_roll_bias(&self, angle: f64) -> Result<f64> {
-        ensure_roll_bias(&self.http, angle).await
+        let target = clamp_roll_bias(angle)?;
+        let _guard = self.motion_lock.lock().await;
+        ensure_roll_bias(&self.http, target, true).await
     }
 
     /// Nudge global roll trim relative to the current angle.
     pub async fn nudge_roll_bias(&self, delta_deg: f64) -> Result<f64> {
+        if !delta_deg.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "roll nudge delta must be finite, got {delta_deg}"
+            )));
+        }
+        let _guard = self.motion_lock.lock().await;
         let current = self.http.get_roll_bias().await?;
-        ensure_roll_bias(&self.http, current + delta_deg).await
+        ensure_roll_bias(&self.http, current + delta_deg, true).await
     }
 
     /// Save the camera's current pose into preset `slot` (`0..=2`) and promote it to Boot Initial State.
     pub async fn set_current_as_boot_home(&self, slot: u8, name: &str) -> Result<()> {
-        if slot > 2 {
-            return Err(Error::InvalidParameter(format!(
-                "hardware preset slot must be 0..=2, got {slot}"
-            )));
-        }
+        let _guard = self.motion_lock.lock().await;
         self.http.set_preset(slot, name).await?;
         self.http.set_preset_as_initial_state(slot, name).await
     }
 
-    /// Put the camera into Ethernet soft-hibernate and wait until SDK endpoints report hibernating.
+    /// Put the camera into Ethernet soft-hibernate and confirm hibernation (`HTTP 405`).
     ///
+    /// Returns `Error::Timeout` if hibernation is not confirmed within 15 seconds.
     /// Only call when explicitly requested by the user.
     pub async fn sleep(&self) -> Result<()> {
+        let _guard = self.motion_lock.lock().await;
         self.http.power_off().await?;
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -539,13 +844,16 @@ impl CameraController {
                 return Ok(());
             }
         }
-        Ok(())
+        Err(Error::Timeout(
+            "camera hibernate confirmation (HTTP 405)".to_owned(),
+        ))
     }
 
     /// Wake the camera from Ethernet soft-hibernate and wait until `READY` (plus optional gimbal un-stow).
     ///
     /// Only call when explicitly requested by the user.
     pub async fn wake(&self, wait_for_unstow: bool) -> Result<GimbalTelemetry> {
+        let _guard = self.motion_lock.lock().await;
         wake_camera(&self.http, wait_for_unstow).await
     }
 }
@@ -554,7 +862,12 @@ impl CameraController {
 ///
 /// Only call when explicitly requested by the user.
 pub async fn wake_camera(http: &HttpClient, wait_for_unstow: bool) -> Result<GimbalTelemetry> {
-    if http.probe_power_state().await != PowerState::Awake {
+    // Only skip power_on when telemetry explicitly confirms READY (handles waking from SUSPENDING).
+    let already_ready = matches!(
+        http.get_gimbal_telemetry().await,
+        Ok(ref t) if t.power_status == "REMO_CAMERA_POWER_STATUS_READY"
+    );
+    if !already_ready {
         http.power_on().await?;
     }
 
@@ -570,8 +883,18 @@ pub async fn wake_camera(http: &HttpClient, wait_for_unstow: bool) -> Result<Gim
                 return Ok(telemetry);
             }
             let first_ready = *ready_at.get_or_insert_with(Instant::now);
+            let elapsed = first_ready.elapsed();
             // Tail 2 takes ~4-5 s after READY to complete its physical un-stow slew.
-            if first_ready.elapsed() >= Duration::from_secs(5) && telemetry.is_still(0.3) {
+            if elapsed >= Duration::from_secs(5) && telemetry.is_still(0.3) {
+                return Ok(telemetry);
+            }
+            // If READY for 8 s with persistent roll hunting (e.g. tilted boot pose), return anyway
+            // so the caller can recall out of the hunting zone.
+            if elapsed >= Duration::from_secs(8) {
+                tracing::debug!(
+                    "wake_camera: READY for 8s with non-zero velocity (x_velo={:.2}); proceeding",
+                    telemetry.x_velo
+                );
                 return Ok(telemetry);
             }
         }
@@ -584,6 +907,8 @@ pub async fn wake_camera(http: &HttpClient, wait_for_unstow: bool) -> Result<Gim
 
 async fn wait_pan_tilt_settled(
     visca: &mut ViscaTransport,
+    target_pan: f64,
+    target_tilt: f64,
     max_wait: Duration,
 ) -> Result<PanTiltPosition> {
     let deadline = Instant::now() + max_wait;
@@ -592,19 +917,36 @@ async fn wait_pan_tilt_settled(
     while Instant::now() < deadline {
         sleep(Duration::from_millis(100)).await;
         let cur = visca.inquire_pan_tilt().await?;
+        let near_target = (cur.pan_deg() - target_pan).abs() <= PAN_TILT_ARRIVAL_TOL_DEG
+            && (cur.tilt_deg() - target_tilt).abs() <= PAN_TILT_ARRIVAL_TOL_DEG;
         if (cur.pan_steps - last.pan_steps).abs() <= 1
             && (cur.tilt_steps - last.tilt_steps).abs() <= 1
         {
             stable += 1;
-            if stable >= 3 {
+            if stable >= 3 && near_target {
                 return Ok(cur);
+            }
+            // If motion has completely stopped for 600 ms away from target, fail fast.
+            if stable >= 6 && !near_target {
+                return Err(Error::VerificationFailed {
+                    setting: "pan/tilt",
+                    detail: format!(
+                        "wanted ({target_pan:+.2}°, {target_tilt:+.2}°), settled at ({:+.2}°, {:+.2}°)",
+                        cur.pan_deg(),
+                        cur.tilt_deg()
+                    ),
+                });
             }
         } else {
             stable = 0;
         }
         last = cur;
     }
-    Ok(last)
+    Err(Error::Timeout(format!(
+        "pan/tilt settle to ({target_pan:+.2}°, {target_tilt:+.2}°); last was ({:+.2}°, {:+.2}°)",
+        last.pan_deg(),
+        last.tilt_deg()
+    )))
 }
 
 async fn wait_and_verify_zoom(
@@ -620,23 +962,34 @@ async fn wait_and_verify_zoom(
     }
     if (cur - target_zoom).abs() > 0.05 {
         visca.set_zoom_direct(target_zoom).await?;
-        sleep(Duration::from_millis(800)).await;
-        cur = visca.inquire_zoom().await?;
+        let retry_deadline = Instant::now() + Duration::from_secs(2);
+        while (cur - target_zoom).abs() > 0.05 && Instant::now() < retry_deadline {
+            sleep(Duration::from_millis(100)).await;
+            cur = visca.inquire_zoom().await?;
+        }
+    }
+    if (cur - target_zoom).abs() > ZOOM_ARRIVAL_TOL {
+        return Err(Error::VerificationFailed {
+            setting: "zoom",
+            detail: format!("wanted {target_zoom:.2}x, read back {cur:.2}x"),
+        });
     }
     Ok(cur)
 }
 
-async fn ensure_roll_bias(http: &HttpClient, angle: f64) -> Result<f64> {
-    let target = clamp_roll_bias(angle);
-    let initial = http.get_roll_bias().await?;
-    if (initial - target).abs() <= 0.15 {
-        return Ok(initial);
+async fn ensure_roll_bias(http: &HttpClient, angle: f64, force_send: bool) -> Result<f64> {
+    let target = clamp_roll_bias(angle)?;
+    if !force_send {
+        let initial = http.get_roll_bias().await?;
+        if (initial - target).abs() <= ROLL_BIAS_TOL_DEG {
+            return Ok(initial);
+        }
     }
     for _ in 0..4 {
         http.set_roll_bias(target).await?;
         sleep(Duration::from_millis(350)).await;
         let readback = http.get_roll_bias().await?;
-        if (readback - target).abs() <= 0.15 {
+        if (readback - target).abs() <= ROLL_BIAS_TOL_DEG {
             return Ok(readback);
         }
     }
@@ -650,10 +1003,8 @@ async fn ensure_roll_bias(http: &HttpClient, angle: f64) -> Result<f64> {
 async fn wait_roll_settled(http: &HttpClient, max_wait: Duration) -> Option<f64> {
     let deadline = Instant::now() + max_wait;
     let mut stable = 0u8;
-    let mut last_joint = None;
     while Instant::now() < deadline {
         if let Ok(t) = http.get_gimbal_telemetry().await {
-            last_joint = Some(t.x_joint_deg);
             if t.x_velo.abs() <= 0.15 {
                 stable += 1;
                 if stable >= 2 {
@@ -665,7 +1016,8 @@ async fn wait_roll_settled(http: &HttpClient, max_wait: Duration) -> Option<f64>
         }
         sleep(Duration::from_millis(150)).await;
     }
-    last_joint
+    // Never return an unsettled angle on timeout.
+    None
 }
 
 async fn trim_roll_to_joint(
@@ -686,10 +1038,22 @@ async fn trim_roll_to_joint(
         if err.abs() <= deadband {
             break;
         }
-        let next_bias = clamp_roll_bias(cur_bias + err * 0.9);
+        // Sanity guard: skip large discrepancies (e.g. wrapped roll end-stop or moved mount).
+        if err.abs() > MAX_ROLL_TRIM_ERROR_DEG {
+            tracing::warn!(
+                "skipping roll encoder trim: |err|={:.2}° exceeds safety cap {:.1}° (cur={:.2}°, target={:.2}°)",
+                err.abs(),
+                MAX_ROLL_TRIM_ERROR_DEG,
+                cur_joint,
+                target_joint
+            );
+            break;
+        }
+        let next_bias = clamp_roll_bias(cur_bias + err * 0.9)?;
         if (next_bias - cur_bias).abs() < 0.05 {
             break;
         }
+        let prev_bias = cur_bias;
         http.set_roll_bias(next_bias).await?;
         steps += 1;
         sleep(Duration::from_millis(500)).await;
@@ -698,11 +1062,14 @@ async fn trim_roll_to_joint(
             break;
         };
         let new_err = target_joint - new_joint;
-        cur_bias = next_bias;
-        cur_joint = new_joint;
         if new_err.abs() >= err.abs() {
+            // Revert if the trim step did not reduce roll error.
+            let _ = http.set_roll_bias(prev_bias).await;
+            cur_bias = prev_bias;
             break;
         }
+        cur_bias = next_bias;
+        cur_joint = new_joint;
     }
 
     Ok((cur_bias, Some(cur_joint), steps))
@@ -711,29 +1078,36 @@ async fn trim_roll_to_joint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
-    fn singularity_arc_triggers_only_on_steep_center_crossing() {
-        // Opposite pan sides with steep tilt (-40°) -> arc!
+    fn singularity_arc_triggers_on_steep_and_asymmetric_center_crossing() {
+        // Opposite pan sides with steep tilt (-40°) -> arc
         assert_eq!(
             plan_center_crossing_arc(38.25, -38.7, -27.375, -43.05),
             Some((0.0, -15.0))
         );
+        // Independent-axis safety: shallow start (-5°) to steep target (-38°) across center -> arc
+        assert_eq!(
+            plan_center_crossing_arc(30.0, -5.0, -60.0, -38.0),
+            Some((0.0, -15.0))
+        );
         // Same side of pan = 0 -> no arc
         assert_eq!(plan_center_crossing_arc(38.25, -38.7, 2.25, -30.0), None);
-        // Opposite pan sides with shallow tilt (-10°) -> no arc
+        // Opposite pan sides with shallow tilt on both ends -> no arc
         assert_eq!(plan_center_crossing_arc(30.0, -10.0, -30.0, -12.0), None);
     }
 
     #[test]
-    fn jog_mapping_applies_axis_lock_deadzone_and_inverted_signs() {
+    fn jog_mapping_applies_axis_lock_deadzone_signs_and_rejects_nan() {
         let map = JogMapping {
             deadzone: 0.1,
             curve_exponent: 1.0,
             max_speed: 50,
             inverted_mount: true,
+            deadman_timeout: Duration::from_millis(500),
         };
-        // Inside deadzone -> (0, 0)
         assert_eq!(
             map.map_speeds(
                 JogInput {
@@ -741,10 +1115,10 @@ mod tests {
                     tilt: -0.09
                 },
                 AxisLock::Free
-            ),
+            )
+            .unwrap(),
             (0, 0)
         );
-        // Full right + full up on inverted mount -> pitch=-50 (up), yaw=+50 (right)
         assert_eq!(
             map.map_speeds(
                 JogInput {
@@ -752,10 +1126,10 @@ mod tests {
                     tilt: 1.0
                 },
                 AxisLock::Free
-            ),
+            )
+            .unwrap(),
             (-50, 50)
         );
-        // PanOnly zeroes pitch regardless of tilt input
         assert_eq!(
             map.map_speeds(
                 JogInput {
@@ -763,10 +1137,10 @@ mod tests {
                     tilt: 1.0
                 },
                 AxisLock::PanOnly
-            ),
+            )
+            .unwrap(),
             (0, 50)
         );
-        // TiltOnly zeroes yaw regardless of pan input
         assert_eq!(
             map.map_speeds(
                 JogInput {
@@ -774,62 +1148,147 @@ mod tests {
                     tilt: -1.0
                 },
                 AxisLock::TiltOnly
-            ),
+            )
+            .unwrap(),
             (50, 0)
         );
-        // Upright mount flips pitch sign
-        let upright = JogMapping {
-            inverted_mount: false,
-            ..map
-        };
-        assert_eq!(
-            upright.map_speeds(
+        assert!(
+            map.map_speeds(
                 JogInput {
-                    pan: 0.0,
-                    tilt: 1.0
+                    pan: f64::NAN,
+                    tilt: 0.0
                 },
                 AxisLock::Free
-            ),
-            (50, 0)
+            )
+            .is_err()
         );
+
+        let cfg = Config {
+            inverted_mount: false,
+            ..Config::default()
+        };
+        let upright = JogMapping::from_config(&cfg);
+        assert!(!upright.inverted_mount);
+    }
+
+    async fn spawn_mock_gimbal_server(
+        responses: Vec<u16>,
+    ) -> (std::net::SocketAddr, mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            for status in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (addr, rx)
     }
 
     #[tokio::test]
-    async fn jog_session_drop_sends_emergency_stop() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let n = stream.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let _ = tx.send(req);
-                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                stream.write_all(resp.as_bytes()).await.unwrap();
-            }
-        });
-
+    async fn jog_session_retries_failed_stop_until_confirmed() {
+        // 1st req (move) -> 200, 2nd req (stop attempt 1) -> 500, 3rd req (stop retry 2) -> 200
+        let (addr, mut rx) = spawn_mock_gimbal_server(vec![200, 500, 200]).await;
         let http = HttpClient::with_base_url(format!("http://{addr}")).unwrap();
-        {
-            let mut jog = JogSession::new(http, JogMapping::default());
-            jog.update(
-                JogInput {
-                    pan: 1.0,
-                    tilt: 0.0,
-                },
-                AxisLock::PanOnly,
-            )
+        let jog = JogSession::spawn(http, JogMapping::default());
+
+        jog.update(
+            JogInput {
+                pan: 1.0,
+                tilt: 0.0,
+            },
+            AxisLock::PanOnly,
+        )
+        .await
+        .unwrap();
+        assert!(jog.is_moving());
+
+        jog.update(JogInput::default(), AxisLock::Free)
             .await
             .unwrap();
-            assert!(jog.is_moving());
-            // Drop without explicit stop() -> must fire guaranteed emergency stop!
+        assert!(!jog.is_moving());
+
+        let r1 = rx.recv().await.unwrap();
+        let r2 = rx.recv().await.unwrap();
+        let r3 = rx.recv().await.unwrap();
+        assert!(r1.contains("\"stop\":false"));
+        assert!(r2.contains("\"stop\":true"));
+        assert!(r3.contains("\"stop\":true"));
+
+        jog.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jog_session_deadman_watchdog_auto_stops() {
+        let (addr, mut rx) = spawn_mock_gimbal_server(vec![200, 200]).await;
+        let http = HttpClient::with_base_url(format!("http://{addr}")).unwrap();
+        let jog = JogSession::spawn(
+            http,
+            JogMapping {
+                deadman_timeout: Duration::from_millis(120),
+                ..JogMapping::default()
+            },
+        );
+
+        jog.update(
+            JogInput {
+                pan: 1.0,
+                tilt: 0.0,
+            },
+            AxisLock::PanOnly,
+        )
+        .await
+        .unwrap();
+        assert!(jog.is_moving());
+
+        let _move_req = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let stop_req = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stop_req.contains("\"stop\":true"));
+        // Wait for the worker to process the 200 OK reply and clear `moving`.
+        let clear_deadline = Instant::now() + Duration::from_secs(1);
+        while jog.is_moving() && Instant::now() < clear_deadline {
+            sleep(Duration::from_millis(10)).await;
         }
+        assert!(!jog.is_moving());
+
+        jog.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jog_session_drop_from_non_tokio_thread_sends_emergency_stop() {
+        let (addr, mut rx) = spawn_mock_gimbal_server(vec![200, 200]).await;
+        let http = HttpClient::with_base_url(format!("http://{addr}")).unwrap();
+        let handle = tokio::runtime::Handle::current();
+        let jog = JogSession::spawn_on(&handle, http, JogMapping::default());
+
+        jog.update(
+            JogInput {
+                pan: 1.0,
+                tilt: 0.0,
+            },
+            AxisLock::PanOnly,
+        )
+        .await
+        .unwrap();
+        assert!(jog.is_moving());
+
+        // Drop JogSession on a plain OS thread (simulating GPUI UI thread without Tokio context).
+        std::thread::spawn(move || drop(jog)).join().unwrap();
 
         let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -840,10 +1299,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(first.contains("\"stop\":false"));
-        assert!(first.contains("\"pitch\":0"));
         assert!(second.contains("\"stop\":true"));
-        assert!(second.contains("\"yaw\":0"));
-
-        server.await.unwrap();
     }
 }

@@ -1,7 +1,7 @@
 //! CLI wrapper around `nadir-core` for capturing, recalling, nudging, and managing shots.
 //!
 //! Usage:
-//!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json list
+//!   cargo run -p nadir-core --example shots -- --file shots.json list
 //!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json capture "Desk"
 //!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json recall "Desk"
 //!   cargo run -p nadir-core --example shots -- --ip <camera-ip> --file shots.json nudge --pan 2.0
@@ -18,9 +18,9 @@ use nadir_core::{CameraController, HttpClient, RecallOptions, ShotStore, wake_ca
 #[derive(Debug, Parser)]
 #[command(about = "Manage and recall Nadir software shots on an OBSBOT Tail 2")]
 struct Args {
-    /// Camera IP address (or set NADIR_CAMERA_IP).
+    /// Camera IP address (or set NADIR_CAMERA_IP). Not required for `list`.
     #[arg(long, env = "NADIR_CAMERA_IP")]
-    ip: IpAddr,
+    ip: Option<IpAddr>,
 
     /// Path to JSON shot store file (defaults to Nadir's platform data directory).
     #[arg(long)]
@@ -76,12 +76,15 @@ enum Command {
     },
     /// Save the current pose to camera slot 0..=2 and set it as boot-up Initial State.
     SetBootHome {
-        /// Hardware preset slot (0..=2, default 0).
-        #[arg(long, default_value_t = 0)]
+        /// Hardware preset slot (0..=2).
+        #[arg(long)]
         slot: u8,
         /// Preset label stored in the camera slot.
         #[arg(long, default_value = "Home")]
         name: String,
+        /// Allow overwriting an existing camera preset in `slot`.
+        #[arg(long)]
+        force: bool,
     },
     /// Put the camera into Ethernet soft-hibernate (`POST /camera/sdk/poweroff`).
     Sleep,
@@ -91,6 +94,10 @@ enum Command {
         #[arg(long)]
         recall: Option<String>,
     },
+}
+
+fn require_ip(ip: Option<IpAddr>) -> Result<IpAddr> {
+    ip.context("--ip (or NADIR_CAMERA_IP) is required for camera commands")
 }
 
 #[tokio::main]
@@ -125,7 +132,8 @@ async fn main() -> Result<()> {
             }
         }
         Command::Capture { name, with_image } => {
-            let ctrl = CameraController::connect(args.ip).await?;
+            let ip = require_ip(args.ip)?;
+            let ctrl = CameraController::connect(ip).await?;
             let shot = ctrl.capture_shot(name, with_image).await?;
             let mut store = ShotStore::open(&store_path)?;
             let saved = store.upsert(shot)?;
@@ -146,13 +154,14 @@ async fn main() -> Result<()> {
             no_arc,
             no_roll_trim,
         } => {
+            let ip = require_ip(args.ip)?;
             let store = ShotStore::open(&store_path)?;
             let shot = store
                 .get_by_name(&name)
                 .with_context(|| format!("shot {name:?} not found in {}", store.path().display()))?
                 .clone();
 
-            let ctrl = CameraController::connect(args.ip).await?;
+            let ctrl = CameraController::connect(ip).await?;
             let opts = RecallOptions {
                 speed,
                 singularity_arc: !no_arc,
@@ -192,7 +201,8 @@ async fn main() -> Result<()> {
             if pan.is_none() && tilt.is_none() && zoom.is_none() && roll.is_none() {
                 bail!("specify at least one of --pan, --tilt, --zoom, or --roll");
             }
-            let ctrl = CameraController::connect(args.ip).await?;
+            let ip = require_ip(args.ip)?;
+            let ctrl = CameraController::connect(ip).await?;
             if let Some(dp) = pan {
                 let pos = ctrl.nudge_pan(dp, speed).await?;
                 println!(
@@ -218,32 +228,51 @@ async fn main() -> Result<()> {
                 println!("Nudged roll_bias by {dr:+.1}° -> roll_bias={r:+.1}°");
             }
         }
-        Command::SetBootHome { slot, name } => {
-            let ctrl = CameraController::connect(args.ip).await?;
+        Command::SetBootHome { slot, name, force } => {
+            let ip = require_ip(args.ip)?;
+            let ctrl = CameraController::connect(ip).await?;
+            if !force {
+                let existing = ctrl.http().get_presets().await?;
+                if let Some(found) = existing.into_iter().find(|p| p.id == slot) {
+                    bail!(
+                        "camera slot {slot} already holds preset {:?}; pass --force to overwrite",
+                        found.decoded_name()
+                    );
+                }
+            }
             ctrl.set_current_as_boot_home(slot, &name).await?;
             println!("Saved current pose to slot {slot} ({name:?}) and set as boot Initial State.");
         }
         Command::Sleep => {
-            let ctrl = CameraController::connect(args.ip).await?;
+            let ip = require_ip(args.ip)?;
+            let ctrl = CameraController::connect(ip).await?;
             ctrl.sleep().await?;
             println!("Camera is now in Ethernet soft-hibernate.");
         }
         Command::Wake { recall } => {
-            let http = HttpClient::new(args.ip)?;
+            let ip = require_ip(args.ip)?;
+            // Validate --recall shot name before waking the camera.
+            let recall_shot = match recall {
+                Some(name) => {
+                    let store = ShotStore::open(&store_path)?;
+                    let shot = store
+                        .get_by_name(&name)
+                        .with_context(|| {
+                            format!("shot {name:?} not found in {}", store.path().display())
+                        })?
+                        .clone();
+                    Some(shot)
+                }
+                None => None,
+            };
+            let http = HttpClient::new(ip)?;
             let telemetry = wake_camera(&http, true).await?;
             println!(
                 "Camera awake and un-stowed: pan={:+.2}° tilt={:+.2}° roll_joint={:+.2}°",
                 telemetry.z_joint_deg, telemetry.y_joint_deg, telemetry.x_joint_deg
             );
-            if let Some(name) = recall {
-                let store = ShotStore::open(&store_path)?;
-                let shot = store
-                    .get_by_name(&name)
-                    .with_context(|| {
-                        format!("shot {name:?} not found in {}", store.path().display())
-                    })?
-                    .clone();
-                let ctrl = CameraController::connect(args.ip).await?;
+            if let Some(shot) = recall_shot {
+                let ctrl = CameraController::connect(ip).await?;
                 let report = ctrl.recall_shot(&shot, &RecallOptions::default()).await?;
                 println!(
                     "Recalled {:?} in {:.0} ms: pan={:+.2}° tilt={:+.2}° zoom={:.2}x roll_bias={:+.1}°",

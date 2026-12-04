@@ -27,8 +27,19 @@ pub const ZOOM_MAX: f64 = 12.0;
 /// Maximum speed accepted by `PUT /camera/sdk/ptz/zoom` (`0..=10`).
 pub const HTTP_ZOOM_MAX_SPEED: u8 = 10;
 
-/// Default timeout for individual camera HTTP requests.
+/// Default timeout for general camera HTTP requests.
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Shorter timeout for jog / stop control packets so stop retries happen quickly.
+const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Format an `IpAddr` for use inside an HTTP or WebSocket URL authority (bracketing IPv6).
+pub fn format_url_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
 
 /// Basic device identity returned by `GET /camera/sdk/device_info`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,32 +97,20 @@ pub struct ExposureSettings {
     #[serde(default)]
     pub compensate: f64,
     /// Auto-exposure ISO floor.
-    #[serde(default = "default_iso_min")]
-    pub iso_min: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso_min: Option<u32>,
     /// Auto-exposure ISO ceiling.
-    #[serde(default = "default_iso_max")]
-    pub iso_max: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso_max: Option<u32>,
     /// Auto-exposure slowest shutter index.
-    #[serde(default = "default_shutter_max")]
-    pub shutter_max: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutter_max: Option<u32>,
     /// Manual shutter index.
-    #[serde(default)]
-    pub shutter_value: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutter_value: Option<u32>,
     /// Manual ISO value.
-    #[serde(default)]
-    pub iso: u32,
-}
-
-fn default_iso_min() -> u32 {
-    100
-}
-
-fn default_iso_max() -> u32 {
-    6400
-}
-
-fn default_shutter_max() -> u32 {
-    33
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iso: Option<u32>,
 }
 
 /// White balance settings mirroring `/camera/sdk/image` (`balance` object).
@@ -204,7 +203,7 @@ impl GimbalTelemetry {
 pub enum PowerState {
     /// Camera daemon is awake and serving SDK endpoints.
     Awake,
-    /// Camera is in Ethernet soft-hibernate (Web UI `200`, SDK `405`).
+    /// Camera is in Ethernet soft-hibernate (SDK returns `405`).
     Hibernating,
     /// Camera is unreachable over the network.
     Unreachable,
@@ -215,26 +214,38 @@ pub enum PowerState {
 pub struct HttpClient {
     base_url: String,
     client: reqwest::Client,
+    control_client: reqwest::Client,
 }
 
 impl HttpClient {
     /// Create a new HTTP client targeting `ip` on port 80.
     pub fn new(ip: IpAddr) -> Result<Self> {
-        Self::with_base_url(format!("http://{ip}"))
+        Self::with_base_url(format!("http://{}", format_url_host(ip)))
     }
 
     /// Create a new HTTP client targeting an explicit base URL (useful for tests).
     pub fn with_base_url(base_url: impl Into<String>) -> Result<Self> {
+        // Bypass environment HTTP proxies so LAN camera control and emergency stops are never intercepted.
         let client = reqwest::Client::builder()
+            .no_proxy()
             .timeout(DEFAULT_HTTP_TIMEOUT)
             .build()
             .map_err(|source| Error::Http {
                 endpoint: "client init".to_owned(),
                 source,
             })?;
+        let control_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(CONTROL_HTTP_TIMEOUT)
+            .build()
+            .map_err(|source| Error::Http {
+                endpoint: "control client init".to_owned(),
+                source,
+            })?;
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             client,
+            control_client,
         })
     }
 
@@ -307,9 +318,13 @@ impl HttpClient {
         Ok(body)
     }
 
-    async fn post_json(&self, path: &str, payload: &impl Serialize) -> Result<String> {
-        let resp = self
-            .client
+    async fn post_json_with(
+        &self,
+        client: &reqwest::Client,
+        path: &str,
+        payload: &impl Serialize,
+    ) -> Result<String> {
+        let resp = client
             .post(self.url(path))
             .json(payload)
             .send()
@@ -389,9 +404,9 @@ impl HttpClient {
 
     /// Set the global roll trim angle, clamped to `[-10.0, 10.0]` and rounded to `0.1°`.
     ///
-    /// Returns the clamped value sent to the camera.
+    /// Rejects non-finite (`NaN`/`Infinity`) values before hitting the wire.
     pub async fn set_roll_bias(&self, angle: f64) -> Result<f64> {
-        let clamped = clamp_roll_bias(angle);
+        let clamped = clamp_roll_bias(angle)?;
         self.put_json("/camera/sdk/ptz/rollbias", &json!({ "angle": clamped }))
             .await?;
         Ok(clamped)
@@ -407,9 +422,9 @@ impl HttpClient {
 
     /// Set zoom ratio over HTTP (`PUT /camera/sdk/ptz/zoom`) with speed `0..=10`.
     ///
-    /// Note: sending a VISCA pan/tilt command *after* this call cancels in-flight zoom.
+    /// Rejects non-finite ratios. Sending a VISCA pan/tilt command *after* this call cancels zoom.
     pub async fn set_zoom(&self, ratio: f64, speed: u8) -> Result<f64> {
-        let ratio = clamp_zoom(ratio);
+        let ratio = clamp_zoom(ratio)?;
         let speed = speed.min(HTTP_ZOOM_MAX_SPEED);
         self.put_json(
             "/camera/sdk/ptz/zoom",
@@ -421,14 +436,15 @@ impl HttpClient {
 
     /// Send a continuous gimbal velocity command (`POST /camera/sdk/ptz/gimbalcontrol`).
     ///
-    /// Callers must pair every non-zero command with [`Self::gimbal_stop`] in a
-    /// guaranteed cleanup path. Prefer [`crate::motion::JogSession`] over calling this directly.
-    pub async fn gimbal_control(&self, pitch: i32, roll: i32, yaw: i32) -> Result<()> {
+    /// Restricted to crate internals so external callers always go through [`crate::motion::JogSession`]
+    /// and its guaranteed-stop cleanup.
+    pub(crate) async fn gimbal_control(&self, pitch: i32, roll: i32, yaw: i32) -> Result<()> {
         let pitch = pitch.clamp(-100, 100);
         let roll = roll.clamp(-100, 100);
         let yaw = yaw.clamp(-100, 100);
         let stop = pitch == 0 && roll == 0 && yaw == 0;
-        self.post_json(
+        self.post_json_with(
+            &self.control_client,
             "/camera/sdk/ptz/gimbalcontrol",
             &json!({
                 "pitch": pitch,
@@ -446,13 +462,6 @@ impl HttpClient {
         self.gimbal_control(0, 0, 0).await
     }
 
-    /// Reset gimbal back to the camera's saved Initial Position (`POST /camera/sdk/ptz/reset`).
-    pub async fn gimbal_reset(&self) -> Result<()> {
-        self.post_json("/camera/sdk/ptz/reset", &json!({ "value": true }))
-            .await?;
-        Ok(())
-    }
-
     /// Read camera hardware preset slots (`GET /camera/sdk/ptz/preset`).
     pub async fn get_presets(&self) -> Result<Vec<CameraPreset>> {
         #[derive(Deserialize)]
@@ -466,6 +475,7 @@ impl HttpClient {
 
     /// Save the camera's current pose into hardware preset slot `id` (`0..=2`).
     pub async fn set_preset(&self, id: u8, name: &str) -> Result<()> {
+        validate_preset_slot(id)?;
         let encoded_name = base64::engine::general_purpose::STANDARD.encode(name.as_bytes());
         self.put_json(
             "/camera/sdk/ptz/preset",
@@ -481,6 +491,7 @@ impl HttpClient {
 
     /// Promote hardware preset slot `id` (`0..=2`) to the camera's boot-up Initial State.
     pub async fn set_preset_as_initial_state(&self, id: u8, name: &str) -> Result<()> {
+        validate_preset_slot(id)?;
         let encoded_name = base64::engine::general_purpose::STANDARD.encode(name.as_bytes());
         self.put_json(
             "/camera/sdk/ptz/preset",
@@ -501,6 +512,11 @@ impl HttpClient {
 
     /// Apply exposure settings (`PUT /camera/sdk/image_exposure`).
     pub async fn set_exposure(&self, settings: &ExposureSettings) -> Result<()> {
+        if !settings.compensate.is_finite() {
+            return Err(Error::InvalidParameter(
+                "exposure compensate must be finite".to_owned(),
+            ));
+        }
         self.put_json("/camera/sdk/image_exposure", settings)
             .await?;
         Ok(())
@@ -542,6 +558,8 @@ impl HttpClient {
     }
 
     /// Probe whether the camera is awake, hibernating, or unreachable.
+    ///
+    /// Firmware in soft-hibernate returns HTTP `405` on `/camera/sdk/device_info`.
     pub async fn probe_power_state(&self) -> PowerState {
         match self
             .client
@@ -551,26 +569,38 @@ impl HttpClient {
         {
             Ok(resp) if resp.status().is_success() => PowerState::Awake,
             Ok(resp) if resp.status().as_u16() == 405 => PowerState::Hibernating,
-            Ok(_) => {
-                // Fall back to checking the embedded Web UI root to distinguish hibernate from booting.
-                match self.client.get(self.url("/")).send().await {
-                    Ok(root) if root.status().is_success() => PowerState::Hibernating,
-                    _ => PowerState::Unreachable,
-                }
-            }
-            Err(_) => PowerState::Unreachable,
+            _ => PowerState::Unreachable,
         }
     }
 }
 
-/// Clamp a roll bias angle to `[-10.0, 10.0]` and round to `0.1°`.
-pub fn clamp_roll_bias(angle: f64) -> f64 {
-    (angle.clamp(ROLL_BIAS_MIN, ROLL_BIAS_MAX) * 10.0).round() / 10.0
+fn validate_preset_slot(id: u8) -> Result<()> {
+    if id > 2 {
+        return Err(Error::InvalidParameter(format!(
+            "hardware preset slot must be 0..=2, got {id}"
+        )));
+    }
+    Ok(())
 }
 
-/// Clamp a zoom ratio to `[1.0, 12.0]` and round to `0.01x`.
-pub fn clamp_zoom(ratio: f64) -> f64 {
-    (ratio.clamp(ZOOM_MIN, ZOOM_MAX) * 100.0).round() / 100.0
+/// Validate finite roll bias, clamp to `[-10.0, 10.0]`, and round to `0.1°`.
+pub fn clamp_roll_bias(angle: f64) -> Result<f64> {
+    if !angle.is_finite() {
+        return Err(Error::InvalidParameter(format!(
+            "roll_bias must be finite, got {angle}"
+        )));
+    }
+    Ok((angle.clamp(ROLL_BIAS_MIN, ROLL_BIAS_MAX) * 10.0).round() / 10.0)
+}
+
+/// Validate finite zoom ratio, clamp to `[1.0, 12.0]`, and round to `0.01x`.
+pub fn clamp_zoom(ratio: f64) -> Result<f64> {
+    if !ratio.is_finite() {
+        return Err(Error::InvalidParameter(format!(
+            "zoom ratio must be finite, got {ratio}"
+        )));
+    }
+    Ok((ratio.clamp(ZOOM_MIN, ZOOM_MAX) * 100.0).round() / 100.0)
 }
 
 fn parse_gimbal_telemetry(root: &Value) -> Result<GimbalTelemetry> {
@@ -633,15 +663,32 @@ fn truncate(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
-    fn clamps_and_rounds_roll_and_zoom() {
-        assert_eq!(clamp_roll_bias(15.0), 10.0);
-        assert_eq!(clamp_roll_bias(-12.4), -10.0);
-        assert_eq!(clamp_roll_bias(-9.16), -9.2);
-        assert_eq!(clamp_zoom(0.5), 1.0);
-        assert_eq!(clamp_zoom(14.0), 12.0);
-        assert_eq!(clamp_zoom(2.346), 2.35);
+    fn clamps_and_rounds_roll_and_zoom_and_rejects_non_finite() {
+        assert_eq!(clamp_roll_bias(15.0).unwrap(), 10.0);
+        assert_eq!(clamp_roll_bias(-12.4).unwrap(), -10.0);
+        assert_eq!(clamp_roll_bias(-9.16).unwrap(), -9.2);
+        assert!(clamp_roll_bias(f64::NAN).is_err());
+        assert!(clamp_roll_bias(f64::INFINITY).is_err());
+
+        assert_eq!(clamp_zoom(0.5).unwrap(), 1.0);
+        assert_eq!(clamp_zoom(14.0).unwrap(), 12.0);
+        assert_eq!(clamp_zoom(2.346).unwrap(), 2.35);
+        assert!(clamp_zoom(f64::NAN).is_err());
+        assert!(clamp_zoom(f64::NEG_INFINITY).is_err());
+    }
+
+    #[test]
+    fn formats_ipv4_and_bracketed_ipv6_hosts() {
+        assert_eq!(
+            format_url_host(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
+            "192.0.2.10"
+        );
+        assert_eq!(format_url_host(IpAddr::V6(Ipv6Addr::LOCALHOST)), "[::1]");
+        let client = HttpClient::new(IpAddr::V6(Ipv6Addr::LOCALHOST)).unwrap();
+        assert_eq!(client.base_url(), "http://[::1]");
     }
 
     #[test]
