@@ -231,7 +231,9 @@ impl NadirView {
         }
 
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            let active = window.is_window_active();
+            this.backend.notify_window_focus(active);
+            if !active {
                 this.stop_hold_zoom(cx);
             }
         }));
@@ -523,6 +525,37 @@ impl NadirView {
             }
         );
 
+        let gp = &self.snapshot.gamepad;
+        let gp_pill = gp.active_name.as_ref().map(|name| {
+            let dot = if gp.enabled {
+                rgb(0x22c55e)
+            } else {
+                rgb(0xf59e0b)
+            };
+            let label = if gp.enabled {
+                format!("Pad: {name}")
+            } else {
+                format!("Pad: {name} (Off)")
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+        });
+
         let is_hibernating = st.power_state == PowerState::Hibernating;
         let is_connected = st.connected;
 
@@ -614,6 +647,7 @@ impl NadirView {
                             .text_color(theme.muted_foreground)
                             .child(ws_badge),
                     )
+                    .children(gp_pill)
                     .child(power_control),
             )
             .child(
@@ -1608,7 +1642,120 @@ impl NadirView {
                             )),
                     ),
             )
+            .child(self.render_gamepad_card(cx))
             .child(telemetry_block)
+    }
+
+    fn render_gamepad_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let gp = &self.snapshot.gamepad;
+
+        let (dot_color, status_text) = if let Some(err) = &gp.init_error {
+            (rgb(0xf59e0b), err.clone())
+        } else if let Some(name) = &gp.active_name {
+            let extra = if gp.connected_count > 1 {
+                format!(" (+{} more)", gp.connected_count - 1)
+            } else {
+                String::new()
+            };
+            if gp.enabled {
+                (rgb(0x22c55e), format!("{name}{extra}"))
+            } else {
+                (rgb(0xf59e0b), format!("{name}{extra} — Disabled"))
+            }
+        } else {
+            (rgb(0x64748b), "No game controller connected".to_owned())
+        };
+
+        let bumper_badge = gp.bumper_lock.map(|lock| {
+            let label = match lock {
+                AxisLock::PanOnly => "L1 Pan Lock",
+                AxisLock::TiltOnly => "R1 Tilt Lock",
+                AxisLock::Free => "Free",
+            };
+            div()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgba(0x38bdf82a))
+                .text_xs()
+                .text_color(rgb(0x7dd3fc))
+                .child(label)
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .p_3()
+            .rounded_md()
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_sm().font_semibold().child("Game Controller"))
+                            .children(bumper_badge),
+                    )
+                    .child(
+                        Switch::new("gamepad-enabled")
+                            .label(if gp.enabled { "Enabled" } else { "Disabled" })
+                            .checked(gp.enabled)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.backend.set_gamepad_enabled(*checked);
+                                this.snapshot.gamepad.enabled = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot_color))
+                            .child(div().text_xs().child(status_text)),
+                    )
+                    .child(
+                        Checkbox::new("gamepad-background")
+                            .label("Allow unfocused")
+                            .checked(gp.background_input)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.backend.set_gamepad_background_input(*checked);
+                                this.snapshot.gamepad.background_input = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("L-Stick: Pan/Tilt  •  L1/R1: Pan/Tilt Lock  •  L3: Cycle Lock  •  L2/R2: Zoom")
+                    .child("D-Pad: 1° Nudge  •  R-Stick X / Start+D-Pad: Roll ±0.5° (R3: 0°)")
+                    .child("A/X: Next/Prev Shot  •  Select+D-Pad: Shots 1–4  •  Y: Save Shot  •  B: STOP"),
+            )
     }
 
     fn render_image_column(&self, cx: &mut Context<Self>) -> impl IntoElement {

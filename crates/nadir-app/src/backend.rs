@@ -1,5 +1,6 @@
 //! Dedicated Tokio backend runtime bridging `nadir-core`, GPUI, and the local WebSocket server.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,10 +24,14 @@ use crate::convert::{
     focus_from_wire, image_to_wire, picture_from_wire, power_state_to_wire, recall_report_to_wire,
     shot_to_wire, telemetry_to_wire, white_balance_from_wire,
 };
+use crate::gamepad::GamepadStatus;
 use crate::server::{self, BoundWsServer};
 
-/// Caller identity `0` represents the local desktop UI; WebSocket clients use IDs `>= 1`.
+/// Caller identity `0` represents the local desktop UI; `1` represents the local gamepad;
+/// WebSocket clients use IDs `>= 2`.
 pub const UI_CALLER_ID: u64 = 0;
+/// Dedicated caller identity for the local `gilrs` game controller polling thread.
+pub const GAMEPAD_CALLER_ID: u64 = 1;
 
 /// Status or error feedback banner displayed in the desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +71,8 @@ pub struct AppSnapshot {
     pub config: Config,
     /// Latest user-facing status/error banner for the UI.
     pub banner: Option<BannerMessage>,
+    /// Live local game controller status and enable flag.
+    pub gamepad: GamepadStatus,
 }
 
 /// Structured command execution error returned to WebSocket callers and UI feedback.
@@ -84,15 +91,17 @@ impl CommandError {
     }
 }
 
-/// Requests sent from GPUI or the local WebSocket server to the Tokio backend.
+/// Requests sent from GPUI, the gamepad thread, or the local WebSocket server to the Tokio backend.
 pub enum BackendRequest {
     /// Execute a v1 protocol command.
     Protocol {
         caller_id: u64,
+        /// For `GAMEPAD_CALLER_ID`, the `GamepadGate` epoch observed when this command was created.
+        gamepad_gate_epoch: Option<u64>,
         command: Command,
         reply: Option<oneshot::Sender<std::result::Result<(), CommandError>>>,
     },
-    /// Stop jog only if `caller_id` currently owns the active jog session (used on WS disconnect).
+    /// Stop jog only if `caller_id` currently owns the active jog session (used on WS/gamepad disconnect).
     StopJogIfOwner { caller_id: u64 },
     /// Configure and connect (or reconnect) to a camera IP address.
     ConnectCamera { ip: IpAddr },
@@ -113,7 +122,50 @@ pub enum BackendRequest {
     Shutdown { reply: oneshot::Sender<()> },
 }
 
-/// Cloneable handle used by GPUI (and the WebSocket server) to talk to the Tokio backend.
+/// Shared atomic gate coordinating gamepad enablement, window focus, and status between
+/// GPUI, the dedicated gamepad OS thread, and `BackendEngine`.
+struct GamepadGate {
+    status: std::sync::Mutex<GamepadStatus>,
+    enabled: AtomicBool,
+    window_focused: AtomicBool,
+    background_input: AtomicBool,
+    gate_epoch: AtomicU64,
+}
+
+impl GamepadGate {
+    fn new() -> Self {
+        Self {
+            status: std::sync::Mutex::new(GamepadStatus::default()),
+            enabled: AtomicBool::new(true),
+            window_focused: AtomicBool::new(true),
+            background_input: AtomicBool::new(false),
+            gate_epoch: AtomicU64::new(0),
+        }
+    }
+
+    fn is_input_active(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+            && (self.window_focused.load(Ordering::Acquire)
+                || self.background_input.load(Ordering::Acquire))
+    }
+
+    fn gate_epoch(&self) -> u64 {
+        self.gate_epoch.load(Ordering::Acquire)
+    }
+
+    fn allows_command(&self, expected_epoch: Option<u64>, command: &Command) -> bool {
+        // Explicit emergency stop is always permitted so a user can always halt motion.
+        if matches!(command, Command::Stop) {
+            return true;
+        }
+        if !self.is_input_active() {
+            return false;
+        }
+        expected_epoch.is_none_or(|expected| self.gate_epoch() == expected)
+    }
+}
+
+/// Cloneable handle used by GPUI, the gamepad thread, and the WebSocket server to talk to the Tokio backend.
 #[derive(Clone)]
 pub struct BackendHandle {
     tx: mpsc::UnboundedSender<BackendRequest>,
@@ -122,6 +174,7 @@ pub struct BackendHandle {
     ws_clients: Arc<AtomicUsize>,
     next_ws_client_id: Arc<AtomicU64>,
     api_addr: SocketAddr,
+    gamepad_gate: Arc<GamepadGate>,
 }
 
 impl BackendHandle {
@@ -130,15 +183,26 @@ impl BackendHandle {
         self.api_addr
     }
 
-    /// Allocate a unique non-zero caller ID for a newly connected WebSocket client.
+    /// Allocate a unique caller ID (`>= 2`) for a newly connected WebSocket client.
     pub fn allocate_ws_client_id(&self) -> u64 {
         self.next_ws_client_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Cheap zero-clone accessor for the current latched [`AxisLock`] (used by the 50 Hz gamepad loop).
+    pub fn axis_lock(&self) -> AxisLock {
+        self.snapshot_rx.borrow().status.axis_lock
     }
 
     /// Borrow a clone of the latest [`AppSnapshot`].
     pub fn snapshot(&self) -> AppSnapshot {
         let mut snap = self.snapshot_rx.borrow().clone();
         snap.ws_clients = self.ws_clients.load(Ordering::Relaxed);
+        if let Ok(gp) = self.gamepad_gate.status.lock() {
+            snap.gamepad = gp.clone();
+        }
+        snap.gamepad.enabled = self.gamepad_gate.enabled.load(Ordering::Acquire);
+        snap.gamepad.background_input = self.gamepad_gate.background_input.load(Ordering::Acquire);
+        snap.gamepad.window_focused = self.gamepad_gate.window_focused.load(Ordering::Acquire);
         snap
     }
 
@@ -154,11 +218,51 @@ impl BackendHandle {
 
     /// Fire-and-forget a v1 protocol command from the GPUI thread.
     pub fn send_command(&self, command: Command) {
+        self.send_command_as(UI_CALLER_ID, command);
+    }
+
+    /// Fire-and-forget a v1 protocol command under an explicit `caller_id`.
+    pub fn send_command_as(&self, caller_id: u64, command: Command) {
         let _ = self.tx.send(BackendRequest::Protocol {
-            caller_id: UI_CALLER_ID,
+            caller_id,
+            gamepad_gate_epoch: None,
             command,
             reply: None,
         });
+    }
+
+    /// Fire-and-forget a gamepad protocol command gated by `gate_epoch`.
+    pub fn send_gamepad_command(&self, gate_epoch: u64, command: Command) {
+        if !self.gamepad_gate.allows_command(Some(gate_epoch), &command) {
+            return;
+        }
+        let _ = self.tx.send(BackendRequest::Protocol {
+            caller_id: GAMEPAD_CALLER_ID,
+            gamepad_gate_epoch: Some(gate_epoch),
+            command,
+            reply: None,
+        });
+    }
+
+    /// Enqueue a gamepad protocol command gated by `gate_epoch` and return a receiver that
+    /// resolves when it finishes. Safe to call and poll via `try_recv()` from non-Tokio threads.
+    pub fn dispatch_gamepad_command(
+        &self,
+        gate_epoch: u64,
+        command: Command,
+    ) -> oneshot::Receiver<std::result::Result<(), CommandError>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if !self.gamepad_gate.allows_command(Some(gate_epoch), &command) {
+            let _ = reply_tx.send(Ok(()));
+            return reply_rx;
+        }
+        let _ = self.tx.send(BackendRequest::Protocol {
+            caller_id: GAMEPAD_CALLER_ID,
+            gamepad_gate_epoch: Some(gate_epoch),
+            command,
+            reply: Some(reply_tx),
+        });
+        reply_rx
     }
 
     /// Execute a v1 protocol command asynchronously and await its result (used by WS server & UI sequential actions).
@@ -171,6 +275,7 @@ impl BackendHandle {
         self.tx
             .send(BackendRequest::Protocol {
                 caller_id,
+                gamepad_gate_epoch: None,
                 command,
                 reply: Some(reply_tx),
             })
@@ -178,6 +283,61 @@ impl BackendHandle {
         reply_rx
             .await
             .map_err(|_| CommandError::new(ErrorCode::Internal, "backend dropped command reply"))?
+    }
+
+    /// Enable or disable local game controller processing. Disabling immediately stops any
+    /// active jog owned by the gamepad without interrupting UI or WebSocket jogs.
+    pub fn set_gamepad_enabled(&self, enabled: bool) {
+        let prev = self.gamepad_gate.enabled.swap(enabled, Ordering::AcqRel);
+        if prev && !enabled {
+            self.gamepad_gate.gate_epoch.fetch_add(1, Ordering::AcqRel);
+            self.stop_jog_if_owner(GAMEPAD_CALLER_ID);
+        }
+    }
+
+    /// Allow or block game controller input while the desktop window is unfocused.
+    pub fn set_gamepad_background_input(&self, allow: bool) {
+        let prev = self
+            .gamepad_gate
+            .background_input
+            .swap(allow, Ordering::AcqRel);
+        if prev && !allow && !self.gamepad_gate.window_focused.load(Ordering::Acquire) {
+            self.gamepad_gate.gate_epoch.fetch_add(1, Ordering::AcqRel);
+            self.stop_jog_if_owner(GAMEPAD_CALLER_ID);
+        }
+    }
+
+    /// Returns whether local game controller processing is currently enabled.
+    pub fn is_gamepad_enabled(&self) -> bool {
+        self.gamepad_gate.enabled.load(Ordering::Acquire)
+    }
+
+    /// Returns `(input_active, gate_epoch)` for the dedicated gamepad polling loop.
+    pub fn gamepad_gate_state(&self) -> (bool, u64) {
+        let epoch = self.gamepad_gate.gate_epoch();
+        let active = self.gamepad_gate.is_input_active();
+        (active, epoch)
+    }
+
+    /// Notify the backend/gamepad bridge of desktop window focus transitions.
+    /// Losing focus when background input is off immediately bumps the gate epoch and stops
+    /// any active gamepad-owned jog.
+    pub fn notify_window_focus(&self, focused: bool) {
+        let prev = self
+            .gamepad_gate
+            .window_focused
+            .swap(focused, Ordering::AcqRel);
+        if prev && !focused && !self.gamepad_gate.background_input.load(Ordering::Acquire) {
+            self.gamepad_gate.gate_epoch.fetch_add(1, Ordering::AcqRel);
+            self.stop_jog_if_owner(GAMEPAD_CALLER_ID);
+        }
+    }
+
+    /// Update the live gamepad connection/status metadata shown in the desktop UI.
+    pub fn set_gamepad_status(&self, status: GamepadStatus) {
+        if let Ok(mut guard) = self.gamepad_gate.status.lock() {
+            *guard = status;
+        }
     }
 
     /// Stop active jog only if `caller_id` currently owns it (prevents one WS client disconnect from stopping another).
@@ -290,16 +450,20 @@ impl BackendRuntime {
                         moving_reason: None,
                         config: config.clone(),
                         banner: None,
+                        gamepad: GamepadStatus::default(),
                     };
                     let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
+
+                    let gamepad_gate = Arc::new(GamepadGate::new());
 
                     let handle = BackendHandle {
                         tx: req_tx,
                         snapshot_rx,
                         events_tx: events_tx.clone(),
                         ws_clients: Arc::clone(&ws_clients),
-                        next_ws_client_id: Arc::new(AtomicU64::new(1)),
+                        next_ws_client_id: Arc::new(AtomicU64::new(2)),
                         api_addr,
+                        gamepad_gate: Arc::clone(&gamepad_gate),
                     };
 
                     if ready_tx.send(Ok(handle.clone())).is_err() {
@@ -313,6 +477,7 @@ impl BackendRuntime {
                         snapshot_tx,
                         events_tx,
                         Arc::clone(&ws_clients),
+                        gamepad_gate,
                     ));
 
                     run_backend_loop(engine, handle, bound, req_rx).await;
@@ -362,6 +527,33 @@ struct ActiveCamera {
     watcher: StatusWatcher,
 }
 
+#[derive(Debug, Default)]
+struct CallerJogState {
+    stop_epoch: u64,
+    pending_jogs: usize,
+}
+
+/// Decrements a caller's `pending_jogs` count when a queued jog task finishes (even on panic/cancel).
+struct PendingJogGuard {
+    engine: Arc<BackendEngine>,
+    caller_id: u64,
+}
+
+impl Drop for PendingJogGuard {
+    fn drop(&mut self) {
+        self.engine.finish_pending_jog(self.caller_id);
+    }
+}
+
+/// FIFO intake snapshot captured synchronously in `run_backend_loop` before spawning a task.
+#[derive(Debug, Clone, Copy)]
+struct ProtocolIntake {
+    caller_id: u64,
+    expected_jog_epoch: u64,
+    expected_caller_epoch: u64,
+    expected_gamepad_gate: Option<u64>,
+}
+
 struct BackendEngine {
     config: Mutex<Config>,
     config_path: PathBuf,
@@ -372,10 +564,18 @@ struct BackendEngine {
     camera: Mutex<Option<ActiveCamera>>,
     /// Serializes ordered Jog / Stop operations so a stale jog can never execute after Stop or release.
     jog_serial_lock: Mutex<()>,
-    /// Incremented on Stop, Disconnect, or Shutdown to invalidate any queued jog before it reaches hardware.
+    /// Incremented synchronously on Stop, zero-jog, Disconnect, or Shutdown to invalidate queued jogs.
     jog_epoch: AtomicU64,
-    /// Tracks which caller (`0` = UI, `>=1` = WS client ID, `u64::MAX` = none) currently owns active jog motion.
+    /// Per-caller FIFO stop epochs and pending jog counts so stale queued jogs cannot slip past
+    /// `StopJogIfOwner` and idle entries can be pruned safely.
+    caller_jog_states: std::sync::Mutex<HashMap<u64, CallerJogState>>,
+    /// Tracks which caller (`0` = UI, `1` = Gamepad, `>= 2` = WS client ID, `u64::MAX` = none) currently owns active jog motion.
     jog_owner: AtomicU64,
+    /// Caller epoch of the jog that currently owns `jog_owner` (prevents a stale stop task from
+    /// halting a newer jog started by the same caller after the stop was enqueued).
+    jog_owner_epoch: AtomicU64,
+    /// Shared gamepad enablement/focus gate validated at dispatch and under `jog_serial_lock`.
+    gamepad_gate: Arc<GamepadGate>,
     /// Prevents auto-reconnect polling after an explicit user `DisconnectCamera`.
     user_disconnected: AtomicBool,
     /// Rejects new jogs and commits during teardown.
@@ -398,6 +598,7 @@ impl BackendEngine {
         snapshot_tx: watch::Sender<AppSnapshot>,
         events_tx: broadcast::Sender<ServerMessage>,
         ws_clients: Arc<AtomicUsize>,
+        gamepad_gate: Arc<GamepadGate>,
     ) -> Self {
         Self {
             config: Mutex::new(config),
@@ -408,7 +609,10 @@ impl BackendEngine {
             camera: Mutex::new(None),
             jog_serial_lock: Mutex::new(()),
             jog_epoch: AtomicU64::new(0),
+            caller_jog_states: std::sync::Mutex::new(HashMap::new()),
             jog_owner: AtomicU64::new(NO_JOG_OWNER),
+            jog_owner_epoch: AtomicU64::new(0),
+            gamepad_gate,
             user_disconnected: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             poll_in_flight: AtomicBool::new(false),
@@ -841,13 +1045,76 @@ impl BackendEngine {
         Ok(())
     }
 
+    fn caller_stop_epoch(&self, caller_id: u64) -> u64 {
+        self.caller_jog_states
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&caller_id).map(|st| st.stop_epoch))
+            .unwrap_or(0)
+    }
+
+    /// Capture a caller's current stop epoch and mark one pending jog in flight so pruning
+    /// can never evict an entry referenced by a queued task.
+    fn begin_pending_jog(&self, caller_id: u64) -> u64 {
+        if let Ok(mut map) = self.caller_jog_states.lock() {
+            let st = map.entry(caller_id).or_default();
+            st.pending_jogs += 1;
+            st.stop_epoch
+        } else {
+            0
+        }
+    }
+
+    fn finish_pending_jog(&self, caller_id: u64) {
+        if let Ok(mut map) = self.caller_jog_states.lock()
+            && let Some(st) = map.get_mut(&caller_id)
+        {
+            st.pending_jogs = st.pending_jogs.saturating_sub(1);
+        }
+    }
+
+    fn bump_caller_stop_epoch(&self, caller_id: u64) -> u64 {
+        if let Ok(mut map) = self.caller_jog_states.lock() {
+            let st = map.entry(caller_id).or_default();
+            st.stop_epoch = st.stop_epoch.wrapping_add(1);
+            let next = st.stop_epoch;
+            // Only prune idle transient WS callers with zero pending jogs (WS IDs are never reused).
+            if map.len() > 256 {
+                map.retain(|&id, entry| {
+                    id == UI_CALLER_ID || id == GAMEPAD_CALLER_ID || entry.pending_jogs > 0
+                });
+            }
+            next
+        } else {
+            0
+        }
+    }
+
     /// Stop both the jog worker and the underlying HTTP gimbal control (always trying both).
     async fn stop_all_motion(&self) -> std::result::Result<(), CommandError> {
         // Invalidate any stale jogs immediately before acquiring the jog lock.
         self.jog_epoch.fetch_add(1, Ordering::AcqRel);
         self.jog_owner.store(NO_JOG_OWNER, Ordering::Release);
         let _jog_guard = self.jog_serial_lock.lock().await;
+        self.stop_active_camera_locked().await
+    }
 
+    /// Stop active jog only if `caller_id` owns a jog started before `stop_epoch`, serialized
+    /// under `jog_serial_lock` so neither another caller's jog nor a newer jog from the same
+    /// caller can be interrupted.
+    async fn stop_jog_if_owner_locked(&self, caller_id: u64, stop_epoch: u64) {
+        let _jog_guard = self.jog_serial_lock.lock().await;
+        if self.jog_owner.load(Ordering::Acquire) != caller_id {
+            return;
+        }
+        if self.jog_owner_epoch.load(Ordering::Acquire) >= stop_epoch {
+            return;
+        }
+        self.jog_owner.store(NO_JOG_OWNER, Ordering::Release);
+        let _ = self.stop_active_camera_locked().await;
+    }
+
+    async fn stop_active_camera_locked(&self) -> std::result::Result<(), CommandError> {
         let parts = {
             let guard = self.camera.lock().await;
             guard
@@ -876,12 +1143,20 @@ impl BackendEngine {
 
     async fn execute_protocol(
         &self,
-        caller_id: u64,
+        intake: ProtocolIntake,
         command: Command,
     ) -> std::result::Result<Option<String>, CommandError> {
         command
             .validate()
             .map_err(|e| CommandError::new(e.error_code(), e.to_string()))?;
+
+        if intake.caller_id == GAMEPAD_CALLER_ID
+            && !self
+                .gamepad_gate
+                .allows_command(intake.expected_gamepad_gate, &command)
+        {
+            return Ok(None);
+        }
 
         match command {
             Command::ListShots => {
@@ -932,9 +1207,13 @@ impl BackendEngine {
                     return Ok(None);
                 }
 
-                // Reject continuous jog while a blocking recall/nudge/wake/sleep is in flight.
+                // Reject continuous jog while a blocking recall/pan-tilt nudge/orientation/wake/sleep
+                // is in flight, but allow simultaneous lens zoom and roll-bias adjustments.
                 if let Some(reason) = self.snapshot_tx.borrow().moving_reason
-                    && reason != MotionReason::Jog
+                    && !matches!(
+                        reason,
+                        MotionReason::Jog | MotionReason::Zoom | MotionReason::Roll
+                    )
                 {
                     return Err(CommandError::new(
                         ErrorCode::Busy,
@@ -942,32 +1221,59 @@ impl BackendEngine {
                     ));
                 }
 
-                let my_epoch = self.jog_epoch.load(Ordering::Acquire);
+                let jog_is_stale = || {
+                    self.shutting_down.load(Ordering::Acquire)
+                        || self.jog_epoch.load(Ordering::Acquire) != intake.expected_jog_epoch
+                        || self.caller_stop_epoch(intake.caller_id) != intake.expected_caller_epoch
+                        || (intake.caller_id == GAMEPAD_CALLER_ID
+                            && !self.gamepad_gate.allows_command(
+                                intake.expected_gamepad_gate,
+                                &Command::Jog {
+                                    pan,
+                                    tilt,
+                                    axis_lock,
+                                },
+                            ))
+                };
+
                 let _jog_guard = self.jog_serial_lock.lock().await;
-                if self.shutting_down.load(Ordering::Acquire)
-                    || self.jog_epoch.load(Ordering::Acquire) != my_epoch
+                if jog_is_stale() {
+                    // Superseded by Stop, caller-scoped StopJogIfOwner, focus/disable, Disconnect, or Shutdown.
+                    return Ok(None);
+                }
+
+                let lock = axis_lock.unwrap_or_else(|| self.snapshot_tx.borrow().status.axis_lock);
+
+                // Defense-in-depth: if this vector maps to zero speed in core's JogMapping and a
+                // *different* caller owns the active jog, ignore it rather than stopping their motion.
+                let cfg_snapshot = self.config.lock().await.clone();
+                let mapped_speeds = JogMapping::from_config(&cfg_snapshot)
+                    .map_speeds(JogInput { pan, tilt }, axis_lock_from_wire(lock))
+                    .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+                let current_owner = self.jog_owner.load(Ordering::Acquire);
+                if mapped_speeds == (0, 0)
+                    && current_owner != NO_JOG_OWNER
+                    && current_owner != intake.caller_id
                 {
-                    // Superseded by Stop, Disconnect, or Shutdown while waiting.
                     return Ok(None);
                 }
 
                 let (controller, jog) = self.active_parts().await?;
                 self.ensure_ai_tracking_disabled(&controller).await?;
 
-                // Re-check epoch after AI-disable HTTP call so a Stop arriving mid-call wins!
-                if self.shutting_down.load(Ordering::Acquire)
-                    || self.jog_epoch.load(Ordering::Acquire) != my_epoch
-                {
+                // Re-check epochs and gamepad gate after AI-disable HTTP call so any Stop/blur wins!
+                if jog_is_stale() {
                     return Ok(None);
                 }
 
-                let lock = axis_lock.unwrap_or_else(|| self.snapshot_tx.borrow().status.axis_lock);
                 jog.update(JogInput { pan, tilt }, axis_lock_from_wire(lock))
                     .await
                     .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
 
                 if jog.is_moving() {
-                    self.jog_owner.store(caller_id, Ordering::Release);
+                    self.jog_owner.store(intake.caller_id, Ordering::Release);
+                    self.jog_owner_epoch
+                        .store(intake.expected_caller_epoch, Ordering::Release);
                     if self.snapshot_tx.borrow().active_shot_id.is_some() {
                         self.publish_active_shot(None, None);
                     }
@@ -1188,13 +1494,25 @@ impl BackendEngine {
             }
             Command::Nudge { axis, delta, speed } => {
                 let controller = self.active_controller().await?;
-                if matches!(axis, NudgeAxis::Pan | NudgeAxis::Tilt) {
+                let is_pan_tilt = matches!(axis, NudgeAxis::Pan | NudgeAxis::Tilt);
+                if is_pan_tilt {
                     let _ = self.stop_all_motion().await;
                     self.ensure_ai_tracking_disabled(&controller).await?;
                 }
                 let default_speed = self.config.lock().await.default_speed;
 
-                self.set_moving(true, Some(MotionReason::Nudge));
+                // Zoom and roll adjustments can run alongside an active pan/tilt jog without
+                // clobbering `MotionReason::Jog` (which would reject jog heartbeats as Busy).
+                let nudge_reason = match axis {
+                    NudgeAxis::Pan | NudgeAxis::Tilt => MotionReason::Nudge,
+                    NudgeAxis::Zoom => MotionReason::Zoom,
+                    NudgeAxis::Roll => MotionReason::Roll,
+                };
+                let set_nudge_reason = is_pan_tilt
+                    || self.snapshot_tx.borrow().moving_reason != Some(MotionReason::Jog);
+                if set_nudge_reason {
+                    self.set_moving(true, Some(nudge_reason));
+                }
                 let res: nadir_core::Result<()> =
                     match axis {
                         NudgeAxis::Pan => controller
@@ -1213,7 +1531,10 @@ impl BackendEngine {
                                 self.publish_status(|st| st.zoom = Some(z));
                             }),
                     };
-                self.set_moving(false, None);
+                if set_nudge_reason && self.snapshot_tx.borrow().moving_reason == Some(nudge_reason)
+                {
+                    self.set_moving(false, None);
+                }
                 res.map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
 
                 if self.snapshot_tx.borrow().active_shot_id.is_some() {
@@ -1226,12 +1547,20 @@ impl BackendEngine {
             }
             Command::SetZoom { ratio, speed } => {
                 let controller = self.active_controller().await?;
-                self.set_moving(true, Some(MotionReason::Zoom));
+                let set_zoom_reason =
+                    self.snapshot_tx.borrow().moving_reason != Some(MotionReason::Jog);
+                if set_zoom_reason {
+                    self.set_moving(true, Some(MotionReason::Zoom));
+                }
                 let res = match speed {
                     Some(spd) => controller.set_zoom_with_speed(ratio, spd).await,
                     None => controller.set_zoom(ratio).await,
                 };
-                self.set_moving(false, None);
+                if set_zoom_reason
+                    && self.snapshot_tx.borrow().moving_reason == Some(MotionReason::Zoom)
+                {
+                    self.set_moving(false, None);
+                }
                 let final_zoom =
                     res.map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
                 self.publish_status(|st| st.zoom = Some(final_zoom));
@@ -1239,9 +1568,17 @@ impl BackendEngine {
             }
             Command::SetRoll { angle } => {
                 let controller = self.active_controller().await?;
-                self.set_moving(true, Some(MotionReason::Roll));
+                let set_roll_reason =
+                    self.snapshot_tx.borrow().moving_reason != Some(MotionReason::Jog);
+                if set_roll_reason {
+                    self.set_moving(true, Some(MotionReason::Roll));
+                }
                 let res = controller.set_roll_bias(angle).await;
-                self.set_moving(false, None);
+                if set_roll_reason
+                    && self.snapshot_tx.borrow().moving_reason == Some(MotionReason::Roll)
+                {
+                    self.set_moving(false, None);
+                }
                 let final_roll =
                     res.map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
                 self.publish_status(|st| st.roll_bias = Some(final_roll));
@@ -1358,8 +1695,14 @@ impl BackendEngine {
                 // Copy boot_shot_id and drop config lock *before* awaiting RecallShot (avoids deadlock).
                 let boot_id = self.config.lock().await.boot_shot_id;
                 if recall_boot_shot && let Some(shot_id) = boot_id {
+                    let recall_intake = ProtocolIntake {
+                        caller_id: intake.caller_id,
+                        expected_jog_epoch: self.jog_epoch.load(Ordering::Acquire),
+                        expected_caller_epoch: self.caller_stop_epoch(intake.caller_id),
+                        expected_gamepad_gate: intake.expected_gamepad_gate,
+                    };
                     let _ = Box::pin(self.execute_protocol(
-                        caller_id,
+                        recall_intake,
                         Command::RecallShot {
                             id: shot_id,
                             speed: None,
@@ -1408,6 +1751,7 @@ async fn run_backend_loop(
                 match req {
                     BackendRequest::Shutdown { reply } => {
                         engine.shutting_down.store(true, Ordering::Release);
+                        engine.jog_epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = ws_shutdown_tx.send(true);
                         engine.disconnect_camera(false, false).await;
                         let _ = ws_task.await;
@@ -1418,12 +1762,11 @@ async fn run_backend_loop(
                         engine.snapshot_tx.send_modify(|s| s.banner = None);
                     }
                     BackendRequest::StopJogIfOwner { caller_id } => {
-                        if engine.jog_owner.load(Ordering::Acquire) == caller_id {
-                            let eng = Arc::clone(&engine);
-                            tokio::spawn(async move {
-                                let _ = eng.stop_all_motion().await;
-                            });
-                        }
+                        let stop_epoch = engine.bump_caller_stop_epoch(caller_id);
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            eng.stop_jog_if_owner_locked(caller_id, stop_epoch).await;
+                        });
                     }
                     BackendRequest::ConnectCamera { ip } => {
                         engine.user_disconnected.store(false, Ordering::Release);
@@ -1445,6 +1788,7 @@ async fn run_backend_loop(
                         });
                     }
                     BackendRequest::DisconnectCamera => {
+                        engine.jog_epoch.fetch_add(1, Ordering::AcqRel);
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
                             eng.disconnect_camera(true, true).await;
@@ -1481,10 +1825,48 @@ async fn run_backend_loop(
                             }
                         });
                     }
-                    BackendRequest::Protocol { caller_id, command, reply } => {
+                    BackendRequest::Protocol {
+                        caller_id,
+                        gamepad_gate_epoch,
+                        command,
+                        reply,
+                    } => {
+                        // Synchronously invalidate queued jogs at FIFO intake on Stop or zero-jog.
+                        let is_global_stop = matches!(command, Command::Stop)
+                            || matches!(
+                                command,
+                                Command::Jog { pan, tilt, .. } if pan == 0.0 && tilt == 0.0
+                            );
+                        if is_global_stop {
+                            engine.jog_epoch.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let is_nonzero_jog = matches!(
+                            command,
+                            Command::Jog { pan, tilt, .. } if pan != 0.0 || tilt != 0.0
+                        );
+                        let expected_jog_epoch = engine.jog_epoch.load(Ordering::Acquire);
+                        let (expected_caller_epoch, pending_guard) = if is_nonzero_jog {
+                            let epoch = engine.begin_pending_jog(caller_id);
+                            (
+                                epoch,
+                                Some(PendingJogGuard {
+                                    engine: Arc::clone(&engine),
+                                    caller_id,
+                                }),
+                            )
+                        } else {
+                            (engine.caller_stop_epoch(caller_id), None)
+                        };
+                        let intake = ProtocolIntake {
+                            caller_id,
+                            expected_jog_epoch,
+                            expected_caller_epoch,
+                            expected_gamepad_gate: gamepad_gate_epoch,
+                        };
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
-                            let res = eng.execute_protocol(caller_id, command).await;
+                            let _pending = pending_guard;
+                            let res = eng.execute_protocol(intake, command).await;
                             match &res {
                                 Ok(Some(msg)) => eng.set_banner(false, msg.clone()),
                                 Ok(None) => {}
@@ -1517,4 +1899,279 @@ async fn run_backend_loop(
     let _ = ws_shutdown_tx.send(true);
     engine.disconnect_camera(false, false).await;
     let _ = ws_task.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    fn dummy_engine() -> BackendEngine {
+        let base = std::env::temp_dir().join(format!("nadir-backend-test-{}", Uuid::new_v4()));
+        let cfg_path = base.with_extension("toml");
+        let shots_path = base.with_extension("json");
+        let store = ShotStore::open(&shots_path).unwrap();
+        let cfg = Config::default();
+        let (snapshot_tx, _) = watch::channel(AppSnapshot {
+            camera_ip: None,
+            api_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ws_clients: 0,
+            shots: Vec::new(),
+            boot_shot_id: None,
+            active_shot_id: None,
+            last_recall: None,
+            status: CameraStatusPayload::default(),
+            moving: false,
+            moving_reason: None,
+            config: cfg.clone(),
+            banner: None,
+            gamepad: GamepadStatus::default(),
+        });
+        let (events_tx, _) = broadcast::channel(16);
+        let engine = BackendEngine::new(
+            cfg,
+            cfg_path,
+            store,
+            snapshot_tx,
+            events_tx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(GamepadGate::new()),
+        );
+        let _ = std::fs::remove_file(&shots_path);
+        engine
+    }
+
+    #[tokio::test]
+    async fn stop_jog_if_owner_only_stops_matching_caller_and_older_generation() {
+        let engine = dummy_engine();
+        engine.jog_owner.store(UI_CALLER_ID, Ordering::Release);
+        engine.jog_owner_epoch.store(0, Ordering::Release);
+        engine.set_moving(true, Some(MotionReason::Jog));
+
+        // Gamepad disconnect must NOT clear UI-owned jog.
+        let stop1 = engine.bump_caller_stop_epoch(GAMEPAD_CALLER_ID);
+        engine
+            .stop_jog_if_owner_locked(GAMEPAD_CALLER_ID, stop1)
+            .await;
+        assert_eq!(engine.jog_owner.load(Ordering::Acquire), UI_CALLER_ID);
+        assert!(engine.snapshot_tx.borrow().moving);
+        assert_eq!(engine.caller_stop_epoch(UI_CALLER_ID), 0);
+        assert_eq!(stop1, 1);
+
+        // If gamepad starts a newer jog at epoch 1, a delayed stop for epoch 1 must NOT stop it.
+        engine.jog_owner.store(GAMEPAD_CALLER_ID, Ordering::Release);
+        engine.jog_owner_epoch.store(1, Ordering::Release);
+        engine
+            .stop_jog_if_owner_locked(GAMEPAD_CALLER_ID, stop1)
+            .await;
+        assert_eq!(engine.jog_owner.load(Ordering::Acquire), GAMEPAD_CALLER_ID);
+        assert!(engine.snapshot_tx.borrow().moving);
+
+        // A subsequent stop bumping to epoch 2 clears the epoch-1 gamepad jog cleanly.
+        let stop2 = engine.bump_caller_stop_epoch(GAMEPAD_CALLER_ID);
+        assert_eq!(stop2, 2);
+        engine
+            .stop_jog_if_owner_locked(GAMEPAD_CALLER_ID, stop2)
+            .await;
+        assert_eq!(engine.jog_owner.load(Ordering::Acquire), NO_JOG_OWNER);
+        assert!(!engine.snapshot_tx.borrow().moving);
+    }
+
+    #[tokio::test]
+    async fn stale_queued_jog_aborts_on_global_stop_caller_stop_or_gamepad_gate() {
+        let engine = dummy_engine();
+
+        // 1. Caller-scoped stop invalidates queued jog from that caller.
+        let stale_caller = engine.caller_stop_epoch(GAMEPAD_CALLER_ID);
+        let _ = engine.bump_caller_stop_epoch(GAMEPAD_CALLER_ID);
+        let res = engine
+            .execute_protocol(
+                ProtocolIntake {
+                    caller_id: GAMEPAD_CALLER_ID,
+                    expected_jog_epoch: engine.jog_epoch.load(Ordering::Acquire),
+                    expected_caller_epoch: stale_caller,
+                    expected_gamepad_gate: Some(engine.gamepad_gate.gate_epoch()),
+                },
+                Command::Jog {
+                    pan: 0.8,
+                    tilt: 0.0,
+                    axis_lock: Some(AxisLock::Free),
+                },
+            )
+            .await;
+        assert!(res.is_ok());
+
+        // 2. Global Stop epoch bump invalidates earlier queued jogs (e.g. before B / STOP).
+        let stale_global = engine.jog_epoch.fetch_add(1, Ordering::AcqRel);
+        let res = engine
+            .execute_protocol(
+                ProtocolIntake {
+                    caller_id: GAMEPAD_CALLER_ID,
+                    expected_jog_epoch: stale_global,
+                    expected_caller_epoch: engine.caller_stop_epoch(GAMEPAD_CALLER_ID),
+                    expected_gamepad_gate: Some(engine.gamepad_gate.gate_epoch()),
+                },
+                Command::Jog {
+                    pan: 0.8,
+                    tilt: 0.0,
+                    axis_lock: Some(AxisLock::Free),
+                },
+            )
+            .await;
+        assert!(res.is_ok());
+
+        // 3. Gamepad gate epoch mismatch (focus loss / disable race) aborts queued gamepad jog.
+        let stale_gate = engine
+            .gamepad_gate
+            .gate_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        let res = engine
+            .execute_protocol(
+                ProtocolIntake {
+                    caller_id: GAMEPAD_CALLER_ID,
+                    expected_jog_epoch: engine.jog_epoch.load(Ordering::Acquire),
+                    expected_caller_epoch: engine.caller_stop_epoch(GAMEPAD_CALLER_ID),
+                    expected_gamepad_gate: Some(stale_gate),
+                },
+                Command::Jog {
+                    pan: 0.8,
+                    tilt: 0.0,
+                    axis_lock: Some(AxisLock::Free),
+                },
+            )
+            .await;
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn zero_speed_jog_from_non_owner_never_stops_other_caller() {
+        let engine = dummy_engine();
+        engine.jog_owner.store(UI_CALLER_ID, Ordering::Release);
+        engine.set_moving(true, Some(MotionReason::Jog));
+
+        // (0.05, 0.05) is non-zero on the wire but rounds to (0, 0) in core JogMapping.
+        // Because UI owns the active jog, gamepad's effective-zero jog returns Ok(None)
+        // without touching the active camera or stopping the UI jog.
+        let res = engine
+            .execute_protocol(
+                ProtocolIntake {
+                    caller_id: GAMEPAD_CALLER_ID,
+                    expected_jog_epoch: engine.jog_epoch.load(Ordering::Acquire),
+                    expected_caller_epoch: engine.caller_stop_epoch(GAMEPAD_CALLER_ID),
+                    expected_gamepad_gate: Some(engine.gamepad_gate.gate_epoch()),
+                },
+                Command::Jog {
+                    pan: 0.05,
+                    tilt: 0.05,
+                    axis_lock: Some(AxisLock::Free),
+                },
+            )
+            .await;
+        assert!(res.is_ok());
+        assert_eq!(engine.jog_owner.load(Ordering::Acquire), UI_CALLER_ID);
+        assert!(engine.snapshot_tx.borrow().moving);
+    }
+
+    #[tokio::test]
+    async fn jog_is_allowed_while_zoom_or_roll_is_moving_but_blocked_during_recall() {
+        let engine = dummy_engine();
+        let make_intake = || ProtocolIntake {
+            caller_id: GAMEPAD_CALLER_ID,
+            expected_jog_epoch: engine.jog_epoch.load(Ordering::Acquire),
+            expected_caller_epoch: engine.caller_stop_epoch(GAMEPAD_CALLER_ID),
+            expected_gamepad_gate: Some(engine.gamepad_gate.gate_epoch()),
+        };
+
+        // During Zoom or Roll, Jog must NOT be rejected with Busy (reaches CameraDisconnected here).
+        for reason in [MotionReason::Zoom, MotionReason::Roll] {
+            engine.set_moving(true, Some(reason));
+            let err = engine
+                .execute_protocol(
+                    make_intake(),
+                    Command::Jog {
+                        pan: 0.6,
+                        tilt: 0.0,
+                        axis_lock: Some(AxisLock::Free),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::CameraDisconnected);
+        }
+
+        // During blocking Recall, Jog IS rejected with Busy.
+        engine.set_moving(true, Some(MotionReason::Recall));
+        let err = engine
+            .execute_protocol(
+                make_intake(),
+                Command::Jog {
+                    pan: 0.6,
+                    tilt: 0.0,
+                    axis_lock: Some(AxisLock::Free),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+    }
+
+    #[tokio::test]
+    async fn handle_separates_caller_ids_and_tracks_gamepad_controls() {
+        let base = std::env::temp_dir().join(format!("nadir-handle-test-{}", Uuid::new_v4()));
+        let cfg_path = base.with_extension("toml");
+        let shots_path = base.with_extension("json");
+        let store = ShotStore::open(&shots_path).unwrap();
+        let cfg = Config {
+            api_port: 0,
+            ..Config::default()
+        };
+        let runtime = BackendRuntime::start(cfg, cfg_path.clone(), store).unwrap();
+        let handle = runtime.handle();
+
+        assert_ne!(UI_CALLER_ID, GAMEPAD_CALLER_ID);
+        let ws1 = handle.allocate_ws_client_id();
+        let ws2 = handle.allocate_ws_client_id();
+        assert!(ws1 >= 2);
+        assert_eq!(ws2, ws1 + 1);
+        assert_eq!(handle.axis_lock(), AxisLock::Free);
+
+        // Disabling bumps gate epoch and marks input inactive.
+        let (active0, epoch0) = handle.gamepad_gate_state();
+        assert!(active0);
+        handle.set_gamepad_enabled(false);
+        let (active1, epoch1) = handle.gamepad_gate_state();
+        assert!(!active1);
+        assert_eq!(epoch1, epoch0 + 1);
+        assert!(!handle.snapshot().gamepad.enabled);
+
+        handle.set_gamepad_enabled(true);
+        assert!(handle.gamepad_gate_state().0);
+
+        // Losing focus with background_input=false bumps gate epoch and pauses input.
+        handle.notify_window_focus(false);
+        let (active2, epoch2) = handle.gamepad_gate_state();
+        assert!(!active2);
+        assert_eq!(epoch2, epoch1 + 1);
+
+        // Enabling background_input allows input even while unfocused.
+        handle.set_gamepad_background_input(true);
+        assert!(handle.gamepad_gate_state().0);
+        assert!(handle.snapshot().gamepad.background_input);
+
+        // Disabling background_input while still unfocused bumps gate epoch and pauses input again.
+        handle.set_gamepad_background_input(false);
+        let (active3, epoch3) = handle.gamepad_gate_state();
+        assert!(!active3);
+        assert_eq!(epoch3, epoch2 + 1);
+
+        // Regaining focus restores input.
+        handle.notify_window_focus(true);
+        assert!(handle.gamepad_gate_state().0);
+
+        tokio::task::spawn_blocking(move || runtime.shutdown())
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&shots_path);
+    }
 }
