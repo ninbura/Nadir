@@ -3,7 +3,11 @@
 //! External plugins (such as the Phase 4 Python StreamController plugin or Stream Deck
 //! Property Inspector scripts) validate their wire messages against these schemas.
 
+use std::collections::BTreeMap;
+
 use schemars::{Schema, schema_for};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::error::Result;
 use crate::messages::{ClientMessage, ServerMessage};
@@ -18,16 +22,45 @@ pub fn server_message_schema() -> Schema {
     schema_for!(ServerMessage)
 }
 
-/// Render [`client_message_schema`] as pretty-printed JSON with a trailing newline.
+/// Render [`client_message_schema`] as pretty-printed JSON with deterministic sorted keys.
 pub fn client_message_schema_json() -> Result<String> {
-    let mut text = serde_json::to_string_pretty(&client_message_schema())?;
-    text.push('\n');
-    Ok(text)
+    canonical_pretty_json(&client_message_schema())
 }
 
-/// Render [`server_message_schema`] as pretty-printed JSON with a trailing newline.
+/// Render [`server_message_schema`] as pretty-printed JSON with deterministic sorted keys.
 pub fn server_message_schema_json() -> Result<String> {
-    let mut text = serde_json::to_string_pretty(&server_message_schema())?;
+    canonical_pretty_json(&server_message_schema())
+}
+
+/// Sort JSON object keys recursively so output is byte-identical even when another workspace
+/// crate enables `serde_json/preserve_order` via Cargo feature unification.
+fn canonical_pretty_json<T: Serialize>(value: &T) -> Result<String> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Canonical {
+        Null,
+        Bool(bool),
+        Number(serde_json::Number),
+        String(String),
+        Array(Vec<Canonical>),
+        Object(BTreeMap<String, Canonical>),
+    }
+
+    fn from_value(v: Value) -> Canonical {
+        match v {
+            Value::Null => Canonical::Null,
+            Value::Bool(b) => Canonical::Bool(b),
+            Value::Number(n) => Canonical::Number(n),
+            Value::String(s) => Canonical::String(s),
+            Value::Array(arr) => Canonical::Array(arr.into_iter().map(from_value).collect()),
+            Value::Object(map) => {
+                Canonical::Object(map.into_iter().map(|(k, v)| (k, from_value(v))).collect())
+            }
+        }
+    }
+
+    let raw = serde_json::to_value(value)?;
+    let mut text = serde_json::to_string_pretty(&from_value(raw))?;
     text.push('\n');
     Ok(text)
 }

@@ -36,6 +36,8 @@ pub struct StatusSnapshot {
     pub focus_mode: Option<String>,
     /// Active AI tracking mode string (e.g. `"none"`).
     pub ai_mode: Option<String>,
+    /// Whether the motorized lens barrel is rotated to portrait orientation.
+    pub switch_portrait: Option<bool>,
     /// Active USB mode integer reported by firmware.
     pub usb_mode: Option<i64>,
     /// Preset switching speed (`1..=10`).
@@ -60,6 +62,7 @@ impl StatusSnapshot {
                 .get("ai_mode")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            switch_portrait: obj.get("switch_portrait").and_then(Value::as_bool),
             usb_mode: obj.get("usb_mode").and_then(Value::as_i64),
             preset_speed: obj.get("preset_speed").and_then(Value::as_i64),
         })
@@ -161,6 +164,7 @@ mod tests {
             "zoom_ratio": 2.3,
             "focus_mode": "afs",
             "ai_mode": "none",
+            "switch_portrait": false,
             "usb_mode": 4,
             "preset_speed": 5
         });
@@ -170,6 +174,7 @@ mod tests {
         assert_eq!(snap.zoom_ratio, Some(2.3));
         assert_eq!(snap.focus_mode.as_deref(), Some("afs"));
         assert_eq!(snap.ai_mode.as_deref(), Some("none"));
+        assert_eq!(snap.switch_portrait, Some(false));
         assert_eq!(snap.usb_mode, Some(4));
 
         // Partial message must not fabricate power_on = true.

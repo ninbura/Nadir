@@ -13,7 +13,7 @@ pub use config::Config;
 pub use error::{Error, Result};
 pub use http::{
     CameraPreset, DeviceInfo, ExposureSettings, FocusSettings, GimbalTelemetry, HttpClient,
-    ImageSettings, PowerState, WhiteBalanceSettings,
+    ImageSettings, PowerState, ScreenSettings, WhiteBalanceSettings,
 };
 pub use motion::{
     AxisLock, CameraController, JogInput, JogMapping, JogSession, RecallOptions, RecallReport,

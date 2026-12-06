@@ -1,210 +1,22 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ServerMessage",
-  "description": "Envelope for every server-to-client WebSocket text frame (`\"v\": 1`).",
-  "type": "object",
-  "properties": {
-    "request_id": {
-      "description": "Echoed client `request_id` when this message responds directly to a client command.",
-      "type": [
-        "string",
-        "null"
-      ],
-      "maxLength": 128,
-      "minLength": 1
-    },
-    "v": {
-      "description": "Wire protocol version tag (always `1`).",
-      "$ref": "#/$defs/ProtocolVersion"
-    }
-  },
-  "oneOf": [
-    {
-      "description": "Initial handshake emitted immediately after a client connects.",
-      "type": "object",
-      "properties": {
-        "server_version": {
-          "description": "Semantic version of the running `nadir-app` server.",
-          "type": "string"
-        },
-        "type": {
-          "type": "string",
-          "const": "hello"
-        }
-      },
-      "required": [
-        "type",
-        "server_version"
-      ]
-    },
-    {
-      "description": "Full ordered list of saved shots (sent on connect, on `list_shots`, and after any shot mutation).",
-      "type": "object",
-      "properties": {
-        "boot_shot_id": {
-          "description": "Currently configured post-wake boot shot UUID, if any.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "format": "uuid"
-        },
-        "shots": {
-          "description": "All saved shots in display order.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Shot"
-          }
-        },
-        "type": {
-          "type": "string",
-          "const": "shots"
-        }
-      },
-      "required": [
-        "type",
-        "shots"
-      ]
-    },
-    {
-      "description": "Currently active/recalled shot (`null` after manual motion away from a shot).",
-      "type": "object",
-      "properties": {
-        "id": {
-          "description": "Active shot UUID, or `null` when no shot is active.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "format": "uuid"
-        },
-        "recall": {
-          "description": "Verified readback summary when emitted at the end of a `recall_shot`.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RecallSummary"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "type": {
-          "type": "string",
-          "const": "active_shot"
-        }
-      },
-      "required": [
-        "type",
-        "id"
-      ]
-    },
-    {
-      "description": "Live camera connection, power, pose, roll trim, IMU telemetry, and image state.",
-      "type": "object",
-      "properties": {
-        "type": {
-          "type": "string",
-          "const": "camera_status"
-        }
-      },
-      "$ref": "#/$defs/CameraStatusPayload",
-      "required": [
-        "type"
-      ]
-    },
-    {
-      "description": "Motion activity indicator (`true` while recalling, jogging, nudging, waking, or sleeping).",
-      "type": "object",
-      "properties": {
-        "moving": {
-          "description": "Whether camera motion or a power transition is currently in progress.",
-          "type": "boolean"
-        },
-        "reason": {
-          "description": "Optional high-level cause of the current motion (`null`/omitted when `moving` is `false`).",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/MotionReason"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "type": {
-          "type": "string",
-          "const": "moving"
-        }
-      },
-      "required": [
-        "type",
-        "moving"
-      ]
-    },
-    {
-      "description": "Confirmation that a client command completed successfully.",
-      "type": "object",
-      "properties": {
-        "command": {
-          "description": "The command `\"type\"` name that completed (e.g. `\"recall_shot\"`).",
-          "type": "string"
-        },
-        "type": {
-          "type": "string",
-          "const": "ack"
-        }
-      },
-      "required": [
-        "type",
-        "command"
-      ]
-    },
-    {
-      "description": "Structured error returned when a frame cannot be parsed, validated, or executed.",
-      "type": "object",
-      "properties": {
-        "code": {
-          "description": "Machine-readable error category.",
-          "$ref": "#/$defs/ErrorCode"
-        },
-        "message": {
-          "description": "Human-readable description naming what failed and why.",
-          "type": "string"
-        },
-        "type": {
-          "type": "string",
-          "const": "error"
-        }
-      },
-      "required": [
-        "type",
-        "code",
-        "message"
-      ]
-    }
-  ],
-  "required": [
-    "v"
-  ],
   "$defs": {
     "AntiFlickerMode": {
       "description": "Anti-flicker line-frequency mode for artificial lighting.",
       "oneOf": [
         {
+          "const": "off",
           "description": "Anti-flicker disabled.",
-          "type": "string",
-          "const": "off"
+          "type": "string"
         },
         {
+          "const": "hz50",
           "description": "50 Hz mains frequency.",
-          "type": "string",
-          "const": "hz50"
+          "type": "string"
         },
         {
+          "const": "hz60",
           "description": "60 Hz mains frequency.",
-          "type": "string",
-          "const": "hz60"
+          "type": "string"
         }
       ]
     },
@@ -212,25 +24,24 @@
       "description": "Single-axis lock mode for continuous joystick and gamepad input.",
       "oneOf": [
         {
+          "const": "free",
           "description": "Both pan and tilt respond simultaneously.",
-          "type": "string",
-          "const": "free"
+          "type": "string"
         },
         {
+          "const": "pan_only",
           "description": "Only pan responds; tilt input is ignored.",
-          "type": "string",
-          "const": "pan_only"
+          "type": "string"
         },
         {
+          "const": "tilt_only",
           "description": "Only tilt responds; pan input is ignored.",
-          "type": "string",
-          "const": "tilt_only"
+          "type": "string"
         }
       ]
     },
     "CameraStatusPayload": {
       "description": "Live camera status payload carried by `camera_status` events.",
-      "type": "object",
       "properties": {
         "ai_mode": {
           "description": "Live AI tracking mode string from the camera status WebSocket (e.g. `\"none\"`), if known.",
@@ -240,9 +51,9 @@
           ]
         },
         "axis_lock": {
-          "description": "Active single-axis lock mode applied to continuous jogs when omitted.",
           "$ref": "#/$defs/AxisLock",
-          "default": "free"
+          "default": "free",
+          "description": "Active single-axis lock mode applied to continuous jogs when omitted."
         },
         "camera_name": {
           "description": "Advertised camera device name, if known.",
@@ -263,7 +74,6 @@
           ]
         },
         "image": {
-          "description": "Current exposure, white balance, and focus settings, if fetched.",
           "anyOf": [
             {
               "$ref": "#/$defs/ImageSettings"
@@ -271,10 +81,10 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Current exposure, white balance, and focus settings, if fetched."
         },
         "orientation": {
-          "description": "Live landscape/portrait barrel orientation from the camera status WebSocket, if known.",
           "anyOf": [
             {
               "$ref": "#/$defs/Orientation"
@@ -282,30 +92,30 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Live landscape/portrait barrel orientation from the camera status WebSocket, if known."
         },
         "pan_deg": {
           "description": "Current pan angle in degrees from VISCA inquiry, if known.",
+          "format": "double",
           "type": [
             "number",
             "null"
-          ],
-          "format": "double"
+          ]
         },
         "power_state": {
-          "description": "Reachability and Ethernet soft-hibernate state of the camera.",
-          "$ref": "#/$defs/PowerState"
+          "$ref": "#/$defs/PowerState",
+          "description": "Reachability and Ethernet soft-hibernate state of the camera."
         },
         "roll_bias": {
           "description": "Current global roll trim in degrees (`-10.0..=10.0`), if known.",
+          "format": "double",
           "type": [
             "number",
             "null"
-          ],
-          "format": "double"
+          ]
         },
         "telemetry": {
-          "description": "Live gimbal IMU and motor-encoder telemetry, if available.",
           "anyOf": [
             {
               "$ref": "#/$defs/GimbalTelemetry"
@@ -313,93 +123,94 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Live gimbal IMU and motor-encoder telemetry, if available."
         },
         "tilt_deg": {
           "description": "Current tilt angle in degrees from VISCA inquiry, if known.",
+          "format": "double",
           "type": [
             "number",
             "null"
-          ],
-          "format": "double"
+          ]
         },
         "zoom": {
           "description": "Current zoom ratio (`1.0..=12.0`), if known.",
+          "format": "double",
           "type": [
             "number",
             "null"
-          ],
-          "format": "double"
+          ]
         }
       },
       "required": [
         "connected",
         "power_state"
-      ]
+      ],
+      "type": "object"
     },
     "ErrorCode": {
       "description": "Machine-readable error codes returned in `error` events.",
       "oneOf": [
         {
+          "const": "invalid_json",
           "description": "Incoming frame could not be parsed as JSON or did not match the v1 message schema.",
-          "type": "string",
-          "const": "invalid_json"
+          "type": "string"
         },
         {
+          "const": "missing_version",
           "description": "Incoming JSON object omitted the required `\"v\"` field.",
-          "type": "string",
-          "const": "missing_version"
+          "type": "string"
         },
         {
+          "const": "unsupported_version",
           "description": "Incoming `\"v\"` field was not `1`.",
-          "type": "string",
-          "const": "unsupported_version"
+          "type": "string"
         },
         {
+          "const": "invalid_parameter",
           "description": "Command parameters failed range or semantic validation.",
-          "type": "string",
-          "const": "invalid_parameter"
+          "type": "string"
         },
         {
+          "const": "shot_not_found",
           "description": "Requested shot UUID does not exist in the store.",
-          "type": "string",
-          "const": "shot_not_found"
+          "type": "string"
         },
         {
+          "const": "camera_disconnected",
           "description": "Camera is not configured or not currently connected.",
-          "type": "string",
-          "const": "camera_disconnected"
+          "type": "string"
         },
         {
+          "const": "camera_hibernating",
           "description": "Camera is in Ethernet soft-hibernate; send `wake` first.",
-          "type": "string",
-          "const": "camera_hibernating"
+          "type": "string"
         },
         {
+          "const": "camera_error",
           "description": "Camera rejected or failed to execute the operation.",
-          "type": "string",
-          "const": "camera_error"
+          "type": "string"
         },
         {
+          "const": "timeout",
           "description": "Camera did not settle or respond within the expected deadline.",
-          "type": "string",
-          "const": "timeout"
+          "type": "string"
         },
         {
+          "const": "busy",
           "description": "Another conflicting motion or power operation is currently in progress.",
-          "type": "string",
-          "const": "busy"
+          "type": "string"
         },
         {
+          "const": "internal",
           "description": "Unexpected internal server error.",
-          "type": "string",
-          "const": "internal"
+          "type": "string"
         }
       ]
     },
     "ExposureSettings": {
       "description": "Exposure settings mirroring Tail 2 `/camera/sdk/image` (`exposure` object).\n\nSent as a complete group in `set_image` so partial updates do not silently reset `mode` or `compensate`.",
-      "type": "object",
       "properties": {
         "auto": {
           "description": "Whether auto-exposure is enabled.",
@@ -407,69 +218,69 @@
         },
         "compensate": {
           "description": "Exposure compensation EV.",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "iso": {
           "description": "Manual ISO value.",
+          "format": "uint32",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
+          ]
         },
         "iso_max": {
           "description": "Auto-exposure ISO ceiling.",
+          "format": "uint32",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
+          ]
         },
         "iso_min": {
           "description": "Auto-exposure ISO floor.",
+          "format": "uint32",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
+          ]
         },
         "mode": {
           "description": "Exposure mode index.",
-          "type": "integer",
-          "format": "int32"
+          "format": "int32",
+          "type": "integer"
         },
         "shutter_max": {
           "description": "Auto-exposure slowest shutter index.",
+          "format": "uint32",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
+          ]
         },
         "shutter_value": {
           "description": "Manual shutter index.",
+          "format": "uint32",
+          "minimum": 0,
           "type": [
             "integer",
             "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
+          ]
         }
       },
       "required": [
         "auto",
         "mode",
         "compensate"
-      ]
+      ],
+      "type": "object"
     },
     "FocusSettings": {
       "description": "Focus settings mirroring Tail 2 `/camera/sdk/image` (`focus` object).\n\nSent as a complete group in `set_image` so partial updates do not silently zero `focus_position`.",
-      "type": "object",
       "properties": {
         "auto_focus_mode": {
           "description": "Auto-focus region mode (e.g. `\"global\"`, `\"face\"`).",
@@ -477,26 +288,26 @@
         },
         "focus_mode": {
           "description": "Focus mode string (e.g. `\"afs\"`, `\"afc\"`, `\"mf\"`).",
-          "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "type": "string"
         },
         "focus_position": {
           "description": "Manual focus position (`1..=100` in manual `\"mf\"` mode; `0..=100` otherwise).",
-          "type": "integer",
           "format": "uint32",
           "maximum": 100,
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
         "focus_mode",
         "auto_focus_mode",
         "focus_position"
-      ]
+      ],
+      "type": "object"
     },
     "GimbalTelemetry": {
       "description": "Live gimbal IMU and motor-encoder telemetry snapshot.",
-      "type": "object",
       "properties": {
         "attitude": {
           "description": "Mounting attitude string (e.g. `\"REMO_BASE_HOOKS\"`).",
@@ -504,8 +315,8 @@
         },
         "error_flag": {
           "description": "Firmware gimbal error flag (`0` = clear).",
-          "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "type": "integer"
         },
         "near_gravity_singularity": {
           "description": "`true` when `|y_euler_deg| >= 82.5°` (near the ±90° gravity pole where horizon-leveling roll may hunt).",
@@ -517,53 +328,53 @@
         },
         "warn_flag": {
           "description": "Firmware gimbal warning flag (`0` = clear).",
-          "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "type": "integer"
         },
         "x_euler_deg": {
           "description": "World roll angle relative to gravity in degrees (`x_euler_angle`).",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "x_joint_deg": {
           "description": "Physical roll motor encoder angle in degrees (`x_joint_angle`).",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "x_velo": {
           "description": "Roll angular velocity in deg/s (`x_velo`).",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "y_euler_deg": {
           "description": "World pitch angle relative to gravity in degrees (`y_euler_angle`).",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "y_joint_deg": {
           "description": "Physical pitch motor encoder angle in degrees (`y_joint_angle`).",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "y_velo": {
           "description": "Pitch angular velocity in deg/s (`y_velo`).",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "z_euler_deg": {
           "description": "World yaw angle in degrees (`z_euler_angle`).",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "z_joint_deg": {
           "description": "Physical yaw motor encoder angle in degrees (`z_joint_angle`).",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "z_velo": {
           "description": "Yaw angular velocity in deg/s (`z_velo`).",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         }
       },
       "required": [
@@ -581,14 +392,13 @@
         "error_flag",
         "power_status",
         "attitude"
-      ]
+      ],
+      "type": "object"
     },
     "ImageSettings": {
       "description": "Full image configuration snapshot reported in `camera_status` events.\n\nOptional flags are omitted rather than defaulted when the camera does not report them.",
-      "type": "object",
       "properties": {
         "anti_flicker": {
-          "description": "Anti-flicker line-frequency mode (`off`, `hz50`, `hz60`), if reported.",
           "anyOf": [
             {
               "$ref": "#/$defs/AntiFlickerMode"
@@ -596,19 +406,20 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Anti-flicker line-frequency mode (`off`, `hz50`, `hz60`), if reported."
         },
         "balance": {
-          "description": "White balance parameters.",
-          "$ref": "#/$defs/WhiteBalanceSettings"
+          "$ref": "#/$defs/WhiteBalanceSettings",
+          "description": "White balance parameters."
         },
         "exposure": {
-          "description": "Exposure parameters.",
-          "$ref": "#/$defs/ExposureSettings"
+          "$ref": "#/$defs/ExposureSettings",
+          "description": "Exposure parameters."
         },
         "focus": {
-          "description": "Focus parameters.",
-          "$ref": "#/$defs/FocusSettings"
+          "$ref": "#/$defs/FocusSettings",
+          "description": "Focus parameters."
         },
         "hdr": {
           "description": "HDR mode enabled, if reported.",
@@ -632,7 +443,6 @@
           ]
         },
         "picture": {
-          "description": "Picture and color tuning parameters (`screen`), if reported.",
           "anyOf": [
             {
               "$ref": "#/$defs/PictureSettings"
@@ -640,57 +450,59 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Picture and color tuning parameters (`screen`), if reported."
         }
       },
       "required": [
         "exposure",
         "balance",
         "focus"
-      ]
+      ],
+      "type": "object"
     },
     "MotionReason": {
       "description": "Reason the camera is currently reported as moving.",
       "oneOf": [
         {
+          "const": "recall",
           "description": "Recalling a saved shot.",
-          "type": "string",
-          "const": "recall"
+          "type": "string"
         },
         {
+          "const": "jog",
           "description": "Continuous joystick / gamepad jog is active.",
-          "type": "string",
-          "const": "jog"
+          "type": "string"
         },
         {
+          "const": "nudge",
           "description": "Single-axis nudge is in progress.",
-          "type": "string",
-          "const": "nudge"
+          "type": "string"
         },
         {
+          "const": "zoom",
           "description": "Direct or smooth zoom change is in progress.",
-          "type": "string",
-          "const": "zoom"
+          "type": "string"
         },
         {
+          "const": "roll",
           "description": "Roll trim adjustment is in progress.",
-          "type": "string",
-          "const": "roll"
+          "type": "string"
         },
         {
+          "const": "orientation",
           "description": "Motorized 90° landscape/portrait barrel rotation is in progress.",
-          "type": "string",
-          "const": "orientation"
+          "type": "string"
         },
         {
+          "const": "wake",
           "description": "Camera is waking from Ethernet soft-hibernate and un-stowing.",
-          "type": "string",
-          "const": "wake"
+          "type": "string"
         },
         {
+          "const": "sleep",
           "description": "Camera is entering Ethernet soft-hibernate.",
-          "type": "string",
-          "const": "sleep"
+          "type": "string"
         }
       ]
     },
@@ -698,62 +510,61 @@
       "description": "Motorized lens barrel orientation (Tail 2 PTZR landscape/portrait switch).",
       "oneOf": [
         {
+          "const": "landscape",
           "description": "Standard horizontal landscape orientation.",
-          "type": "string",
-          "const": "landscape"
+          "type": "string"
         },
         {
+          "const": "portrait",
           "description": "Vertical 90° portrait orientation.",
-          "type": "string",
-          "const": "portrait"
+          "type": "string"
         }
       ]
     },
     "PictureSettings": {
       "description": "Picture and color tuning settings mirroring Tail 2 `/camera/sdk/image` (`screen` object).\n\nSent as a complete group in `set_image` so partial updates do not silently reset sliders.",
-      "type": "object",
       "properties": {
         "contrast": {
           "description": "Contrast (`0..=100`).",
-          "type": "integer",
           "format": "uint32",
           "maximum": 100,
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         },
         "luma": {
           "description": "Brightness (`luma`, `0..=100`).",
-          "type": "integer",
           "format": "uint32",
           "maximum": 100,
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         },
         "mode": {
           "description": "Image style mode index (`0..=100`; `0` = standard, manual style mode unlocks custom sliders).",
-          "type": "integer",
           "format": "uint32",
           "maximum": 100,
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         },
         "saturation": {
           "description": "Saturation (`0..=100`).",
-          "type": "integer",
           "format": "uint32",
           "maximum": 100,
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         },
         "sharpness": {
           "description": "Sharpness (`0..=100`).",
-          "type": "integer",
           "format": "uint32",
           "maximum": 100,
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         },
         "tone": {
           "description": "Hue (`tone`, `0..=100`).",
-          "type": "integer",
           "format": "uint32",
           "maximum": 100,
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -763,36 +574,36 @@
         "saturation",
         "sharpness",
         "tone"
-      ]
+      ],
+      "type": "object"
     },
     "PowerState": {
       "description": "High-level reachability and power state of the camera over Ethernet.",
       "oneOf": [
         {
+          "const": "awake",
           "description": "Camera daemon is awake and serving SDK endpoints.",
-          "type": "string",
-          "const": "awake"
+          "type": "string"
         },
         {
+          "const": "hibernating",
           "description": "Camera is in Ethernet soft-hibernate (SDK returns HTTP `405`).",
-          "type": "string",
-          "const": "hibernating"
+          "type": "string"
         },
         {
+          "const": "unreachable",
           "description": "Camera is unreachable over the network.",
-          "type": "string",
-          "const": "unreachable"
+          "type": "string"
         }
       ]
     },
     "ProtocolVersion": {
+      "const": 1,
       "description": "Local WebSocket protocol version (must be 1).",
-      "type": "integer",
-      "const": 1
+      "type": "integer"
     },
     "RecallSummary": {
       "description": "Summary of a completed shot recall with verified readback values.",
-      "type": "object",
       "properties": {
         "arced": {
           "description": "Whether a center-crossing singularity-avoidance arc was executed.",
@@ -800,44 +611,44 @@
         },
         "elapsed_ms": {
           "description": "Total elapsed recall duration in milliseconds.",
-          "type": "integer",
           "format": "uint64",
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         },
         "pan_deg": {
           "description": "Settled pan angle in degrees.",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "roll_bias": {
           "description": "Final applied global `roll_bias` in degrees.",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "roll_joint_deg": {
           "description": "Settled physical roll motor encoder angle (`x_joint_angle`), if telemetry was available.",
+          "format": "double",
           "type": [
             "number",
             "null"
-          ],
-          "format": "double"
+          ]
         },
         "roll_trim_steps": {
           "description": "Number of motor-encoder roll trim adjustments executed.",
-          "type": "integer",
           "format": "uint8",
           "maximum": 255,
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         },
         "tilt_deg": {
           "description": "Settled tilt angle in degrees.",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         },
         "zoom": {
           "description": "Settled zoom ratio.",
-          "type": "number",
-          "format": "double"
+          "format": "double",
+          "type": "number"
         }
       },
       "required": [
@@ -848,14 +659,13 @@
         "zoom",
         "roll_bias",
         "roll_trim_steps"
-      ]
+      ],
+      "type": "object"
     },
     "Shot": {
       "description": "A saved camera framing preset stored by Nadir (unlimited count).",
-      "type": "object",
       "properties": {
         "exposure": {
-          "description": "Optional exposure settings applied on recall.",
           "anyOf": [
             {
               "$ref": "#/$defs/ExposureSettings"
@@ -863,10 +673,10 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Optional exposure settings applied on recall."
         },
         "focus": {
-          "description": "Optional focus settings applied on recall.",
           "anyOf": [
             {
               "$ref": "#/$defs/FocusSettings"
@@ -874,49 +684,49 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Optional focus settings applied on recall."
         },
         "id": {
           "description": "Stable unique identifier for this shot.",
-          "type": "string",
-          "format": "uuid"
+          "format": "uuid",
+          "type": "string"
         },
         "name": {
           "description": "Human-readable shot name.",
-          "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "type": "string"
         },
         "pan_deg": {
           "description": "Target pan angle in degrees (`-150.0..=150.0`).",
-          "type": "number",
           "format": "double",
           "maximum": 150.0,
-          "minimum": -150.0
+          "minimum": -150.0,
+          "type": "number"
         },
         "roll_bias": {
           "description": "Target global roll trim in degrees (`-10.0..=10.0`).",
-          "type": "number",
           "format": "double",
           "maximum": 10.0,
-          "minimum": -10.0
+          "minimum": -10.0,
+          "type": "number"
         },
         "roll_joint_deg": {
           "description": "Optional physical roll motor encoder angle (`x_joint_angle`) captured with the shot.",
+          "format": "double",
           "type": [
             "number",
             "null"
-          ],
-          "format": "double"
+          ]
         },
         "tilt_deg": {
           "description": "Target tilt angle in degrees (`-90.0..=90.0`; negative = downward on inverted mount).",
-          "type": "number",
           "format": "double",
           "maximum": 90.0,
-          "minimum": -90.0
+          "minimum": -90.0,
+          "type": "number"
         },
         "white_balance": {
-          "description": "Optional white balance settings applied on recall.",
           "anyOf": [
             {
               "$ref": "#/$defs/WhiteBalanceSettings"
@@ -924,14 +734,15 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Optional white balance settings applied on recall."
         },
         "zoom": {
           "description": "Target zoom ratio (`1.0..=12.0`).",
-          "type": "number",
           "format": "double",
           "maximum": 12.0,
-          "minimum": 1.0
+          "minimum": 1.0,
+          "type": "number"
         }
       },
       "required": [
@@ -941,29 +752,218 @@
         "tilt_deg",
         "zoom",
         "roll_bias"
-      ]
+      ],
+      "type": "object"
     },
     "WhiteBalanceSettings": {
       "description": "White balance settings mirroring Tail 2 `/camera/sdk/image` (`balance` object).",
-      "type": "object",
       "properties": {
         "color": {
           "description": "Color temperature in Kelvin (`2000..=10000` in manual mode).",
-          "type": "integer",
           "format": "uint32",
           "maximum": 10000,
-          "minimum": 0
+          "minimum": 0,
+          "type": "integer"
         },
         "mode": {
           "description": "White balance mode (`0` = auto, manual kelvin mode otherwise).",
-          "type": "integer",
-          "format": "int32"
+          "format": "int32",
+          "type": "integer"
         }
       },
       "required": [
         "mode",
         "color"
-      ]
+      ],
+      "type": "object"
     }
-  }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Envelope for every server-to-client WebSocket text frame (`\"v\": 1`).",
+  "oneOf": [
+    {
+      "description": "Initial handshake emitted immediately after a client connects.",
+      "properties": {
+        "server_version": {
+          "description": "Semantic version of the running `nadir-app` server.",
+          "type": "string"
+        },
+        "type": {
+          "const": "hello",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "server_version"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Full ordered list of saved shots (sent on connect, on `list_shots`, and after any shot mutation).",
+      "properties": {
+        "boot_shot_id": {
+          "description": "Currently configured post-wake boot shot UUID, if any.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shots": {
+          "description": "All saved shots in display order.",
+          "items": {
+            "$ref": "#/$defs/Shot"
+          },
+          "type": "array"
+        },
+        "type": {
+          "const": "shots",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "shots"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Currently active/recalled shot (`null` after manual motion away from a shot).",
+      "properties": {
+        "id": {
+          "description": "Active shot UUID, or `null` when no shot is active.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recall": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecallSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Verified readback summary when emitted at the end of a `recall_shot`."
+        },
+        "type": {
+          "const": "active_shot",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "type": "object"
+    },
+    {
+      "$ref": "#/$defs/CameraStatusPayload",
+      "description": "Live camera connection, power, pose, roll trim, IMU telemetry, and image state.",
+      "properties": {
+        "type": {
+          "const": "camera_status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Motion activity indicator (`true` while recalling, jogging, nudging, waking, or sleeping).",
+      "properties": {
+        "moving": {
+          "description": "Whether camera motion or a power transition is currently in progress.",
+          "type": "boolean"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MotionReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional high-level cause of the current motion (`null`/omitted when `moving` is `false`)."
+        },
+        "type": {
+          "const": "moving",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "moving"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Confirmation that a client command completed successfully.",
+      "properties": {
+        "command": {
+          "description": "The command `\"type\"` name that completed (e.g. `\"recall_shot\"`).",
+          "type": "string"
+        },
+        "type": {
+          "const": "ack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "command"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Structured error returned when a frame cannot be parsed, validated, or executed.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode",
+          "description": "Machine-readable error category."
+        },
+        "message": {
+          "description": "Human-readable description naming what failed and why.",
+          "type": "string"
+        },
+        "type": {
+          "const": "error",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "code",
+        "message"
+      ],
+      "type": "object"
+    }
+  ],
+  "properties": {
+    "request_id": {
+      "description": "Echoed client `request_id` when this message responds directly to a client command.",
+      "maxLength": 128,
+      "minLength": 1,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "v": {
+      "$ref": "#/$defs/ProtocolVersion",
+      "description": "Wire protocol version tag (always `1`)."
+    }
+  },
+  "required": [
+    "v"
+  ],
+  "title": "ServerMessage",
+  "type": "object"
 }

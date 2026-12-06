@@ -135,6 +135,29 @@ pub struct FocusSettings {
     pub focus_position: u32,
 }
 
+/// Picture / color tuning settings mirroring `/camera/sdk/image` (`screen` object).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenSettings {
+    /// Image style mode index (`0` = standard).
+    #[serde(default)]
+    pub mode: u32,
+    /// Brightness (`luma`, `0..=100`).
+    #[serde(default)]
+    pub luma: u32,
+    /// Contrast (`0..=100`).
+    #[serde(default)]
+    pub contrast: u32,
+    /// Saturation (`0..=100`).
+    #[serde(default)]
+    pub saturation: u32,
+    /// Sharpness (`0..=100`).
+    #[serde(default)]
+    pub sharpness: u32,
+    /// Hue (`tone`, `0..=100`).
+    #[serde(default)]
+    pub tone: u32,
+}
+
 /// Full image configuration snapshot returned by `GET /camera/sdk/image`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageSettings {
@@ -144,12 +167,21 @@ pub struct ImageSettings {
     pub balance: WhiteBalanceSettings,
     /// Focus parameters.
     pub focus: FocusSettings,
-    /// Horizontal mirror state.
-    #[serde(default)]
-    pub mirror: bool,
-    /// Anti-flicker mode index.
-    #[serde(default)]
-    pub anti_flicker: i32,
+    /// Picture and color tuning parameters (`screen`), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenSettings>,
+    /// Horizontal mirror state, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<bool>,
+    /// Anti-flicker mode integer, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_flicker: Option<i32>,
+    /// HDR enabled flag, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+    /// Night mode enabled flag, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub night_mode: Option<bool>,
 }
 
 /// Live gimbal IMU and motor-encoder telemetry from `GET /camera/test/status`.
@@ -531,6 +563,64 @@ impl HttpClient {
     /// Apply focus settings (`PUT /camera/sdk/image_af`).
     pub async fn set_focus(&self, settings: &FocusSettings) -> Result<()> {
         self.put_json("/camera/sdk/image_af", settings).await?;
+        Ok(())
+    }
+
+    /// Apply picture / color tuning settings (`PUT /camera/sdk/image_screen`).
+    pub async fn set_screen(&self, settings: &ScreenSettings) -> Result<()> {
+        self.put_json("/camera/sdk/image_screen", settings).await?;
+        Ok(())
+    }
+
+    /// Toggle horizontal mirror (`PUT /camera/sdk/image_mirror`).
+    pub async fn set_mirror(&self, enable: bool) -> Result<()> {
+        self.put_json("/camera/sdk/image_mirror", &json!({ "enable": enable }))
+            .await?;
+        Ok(())
+    }
+
+    /// Set anti-flicker mode (`PUT /camera/sdk/image/exposure/antiflick/mode`).
+    pub async fn set_anti_flicker(&self, mode: &str) -> Result<()> {
+        self.put_json(
+            "/camera/sdk/image/exposure/antiflick/mode",
+            &json!({ "mode": mode }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Toggle HDR (`PUT /camera/sdk/image/hdr/control`).
+    pub async fn set_hdr(&self, enable: bool) -> Result<()> {
+        let control = if enable { "on" } else { "off" };
+        self.put_json(
+            "/camera/sdk/image/hdr/control",
+            &json!({ "control": control }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Rotate the Tail 2's motorized lens barrel 90° between landscape and portrait (`POST /camera/sdk/switch_portrait`).
+    pub async fn set_portrait(&self, portrait: bool) -> Result<()> {
+        self.post_json_with(
+            &self.client,
+            "/camera/sdk/switch_portrait",
+            &json!({ "enable": portrait }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Set the camera's AI tracking workmode (`PUT /camera/sdk/ai/workmode`).
+    pub async fn set_ai_mode(&self, mode: &str) -> Result<()> {
+        let trimmed = mode.trim();
+        if trimmed.is_empty() {
+            return Err(Error::InvalidParameter(
+                "ai mode must not be empty".to_owned(),
+            ));
+        }
+        self.put_json("/camera/sdk/ai/workmode", &json!({ "mode": trimmed }))
+            .await?;
         Ok(())
     }
 
