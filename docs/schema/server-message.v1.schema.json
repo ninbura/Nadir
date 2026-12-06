@@ -188,6 +188,26 @@
     "v"
   ],
   "$defs": {
+    "AntiFlickerMode": {
+      "description": "Anti-flicker line-frequency mode for artificial lighting.",
+      "oneOf": [
+        {
+          "description": "Anti-flicker disabled.",
+          "type": "string",
+          "const": "off"
+        },
+        {
+          "description": "50 Hz mains frequency.",
+          "type": "string",
+          "const": "hz50"
+        },
+        {
+          "description": "60 Hz mains frequency.",
+          "type": "string",
+          "const": "hz60"
+        }
+      ]
+    },
     "AxisLock": {
       "description": "Single-axis lock mode for continuous joystick and gamepad input.",
       "oneOf": [
@@ -213,7 +233,7 @@
       "type": "object",
       "properties": {
         "ai_mode": {
-          "description": "Live AI tracking mode string from the camera status WebSocket, if known.",
+          "description": "Live AI tracking mode string from the camera status WebSocket (e.g. `\"none\"`), if known.",
           "type": [
             "string",
             "null"
@@ -247,6 +267,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/ImageSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "orientation": {
+          "description": "Live landscape/portrait barrel orientation from the camera status WebSocket, if known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Orientation"
             },
             {
               "type": "null"
@@ -553,14 +584,19 @@
       ]
     },
     "ImageSettings": {
-      "description": "Full image configuration snapshot reported in `camera_status` events.",
+      "description": "Full image configuration snapshot reported in `camera_status` events.\n\nOptional flags are omitted rather than defaulted when the camera does not report them.",
       "type": "object",
       "properties": {
         "anti_flicker": {
-          "description": "Anti-flicker mode index.",
-          "type": "integer",
-          "format": "int32",
-          "default": 0
+          "description": "Anti-flicker line-frequency mode (`off`, `hz50`, `hz60`), if reported.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AntiFlickerMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "balance": {
           "description": "White balance parameters.",
@@ -574,10 +610,37 @@
           "description": "Focus parameters.",
           "$ref": "#/$defs/FocusSettings"
         },
+        "hdr": {
+          "description": "HDR mode enabled, if reported.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "mirror": {
-          "description": "Horizontal mirror state.",
-          "type": "boolean",
-          "default": false
+          "description": "Horizontal mirror state, if reported.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "night_mode": {
+          "description": "Night view mode enabled (read-only), if reported.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "picture": {
+          "description": "Picture and color tuning parameters (`screen`), if reported.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PictureSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -615,6 +678,11 @@
           "const": "roll"
         },
         {
+          "description": "Motorized 90° landscape/portrait barrel rotation is in progress.",
+          "type": "string",
+          "const": "orientation"
+        },
+        {
           "description": "Camera is waking from Ethernet soft-hibernate and un-stowing.",
           "type": "string",
           "const": "wake"
@@ -624,6 +692,77 @@
           "type": "string",
           "const": "sleep"
         }
+      ]
+    },
+    "Orientation": {
+      "description": "Motorized lens barrel orientation (Tail 2 PTZR landscape/portrait switch).",
+      "oneOf": [
+        {
+          "description": "Standard horizontal landscape orientation.",
+          "type": "string",
+          "const": "landscape"
+        },
+        {
+          "description": "Vertical 90° portrait orientation.",
+          "type": "string",
+          "const": "portrait"
+        }
+      ]
+    },
+    "PictureSettings": {
+      "description": "Picture and color tuning settings mirroring Tail 2 `/camera/sdk/image` (`screen` object).\n\nSent as a complete group in `set_image` so partial updates do not silently reset sliders.",
+      "type": "object",
+      "properties": {
+        "contrast": {
+          "description": "Contrast (`0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "luma": {
+          "description": "Brightness (`luma`, `0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "mode": {
+          "description": "Image style mode index (`0..=100`; `0` = standard, manual style mode unlocks custom sliders).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "saturation": {
+          "description": "Saturation (`0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "sharpness": {
+          "description": "Sharpness (`0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "tone": {
+          "description": "Hue (`tone`, `0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "mode",
+        "luma",
+        "contrast",
+        "saturation",
+        "sharpness",
+        "tone"
       ]
     },
     "PowerState": {

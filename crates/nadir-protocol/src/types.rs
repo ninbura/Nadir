@@ -28,6 +28,8 @@ pub const HTTP_ZOOM_SPEED_MAX: u8 = 10;
 pub const HARDWARE_PRESET_SLOT_MAX: u8 = 2;
 /// Maximum length accepted for `request_id` correlation strings (Unicode scalar values).
 pub const MAX_REQUEST_ID_LEN: usize = 128;
+/// Maximum length accepted for `set_ai_mode` mode strings (Unicode scalar values).
+pub const MAX_AI_MODE_LEN: usize = 64;
 
 /// Single-axis lock mode for continuous joystick and gamepad input.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -83,10 +85,36 @@ pub enum MotionReason {
     Zoom,
     /// Roll trim adjustment is in progress.
     Roll,
+    /// Motorized 90° landscape/portrait barrel rotation is in progress.
+    Orientation,
     /// Camera is waking from Ethernet soft-hibernate and un-stowing.
     Wake,
     /// Camera is entering Ethernet soft-hibernate.
     Sleep,
+}
+
+/// Anti-flicker line-frequency mode for artificial lighting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AntiFlickerMode {
+    /// Anti-flicker disabled.
+    #[default]
+    Off,
+    /// 50 Hz mains frequency.
+    Hz50,
+    /// 60 Hz mains frequency.
+    Hz60,
+}
+
+/// Motorized lens barrel orientation (Tail 2 PTZR landscape/portrait switch).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation {
+    /// Standard horizontal landscape orientation.
+    #[default]
+    Landscape,
+    /// Vertical 90° portrait orientation.
+    Portrait,
 }
 
 /// Machine-readable error codes returned in `error` events.
@@ -227,7 +255,55 @@ impl FocusSettings {
     }
 }
 
+/// Picture and color tuning settings mirroring Tail 2 `/camera/sdk/image` (`screen` object).
+///
+/// Sent as a complete group in `set_image` so partial updates do not silently reset sliders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PictureSettings {
+    /// Image style mode index (`0..=100`; `0` = standard, manual style mode unlocks custom sliders).
+    #[schemars(range(min = 0, max = 100))]
+    pub mode: u32,
+    /// Brightness (`luma`, `0..=100`).
+    #[schemars(range(min = 0, max = 100))]
+    pub luma: u32,
+    /// Contrast (`0..=100`).
+    #[schemars(range(min = 0, max = 100))]
+    pub contrast: u32,
+    /// Saturation (`0..=100`).
+    #[schemars(range(min = 0, max = 100))]
+    pub saturation: u32,
+    /// Sharpness (`0..=100`).
+    #[schemars(range(min = 0, max = 100))]
+    pub sharpness: u32,
+    /// Hue (`tone`, `0..=100`).
+    #[schemars(range(min = 0, max = 100))]
+    pub tone: u32,
+}
+
+impl PictureSettings {
+    /// Validate that `mode` and all five picture sliders are within `[0, 100]`.
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("mode", self.mode),
+            ("luma", self.luma),
+            ("contrast", self.contrast),
+            ("saturation", self.saturation),
+            ("sharpness", self.sharpness),
+            ("tone", self.tone),
+        ] {
+            if val > 100 {
+                return Err(ProtocolError::InvalidParameter(format!(
+                    "picture {name} must be within [0, 100], got {val}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Full image configuration snapshot reported in `camera_status` events.
+///
+/// Optional flags are omitted rather than defaulted when the camera does not report them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ImageSettings {
     /// Exposure parameters.
@@ -236,18 +312,31 @@ pub struct ImageSettings {
     pub balance: WhiteBalanceSettings,
     /// Focus parameters.
     pub focus: FocusSettings,
-    /// Horizontal mirror state.
-    #[serde(default)]
-    pub mirror: bool,
-    /// Anti-flicker mode index.
-    #[serde(default)]
-    pub anti_flicker: i32,
+    /// Picture and color tuning parameters (`screen`), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<PictureSettings>,
+    /// Horizontal mirror state, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<bool>,
+    /// Anti-flicker line-frequency mode (`off`, `hz50`, `hz60`), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_flicker: Option<AntiFlickerMode>,
+    /// HDR mode enabled, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+    /// Night view mode enabled (read-only), if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub night_mode: Option<bool>,
 }
 
 impl ImageSettings {
-    /// Validate finite floating-point fields so server serialization never emits `null` for numbers.
+    /// Validate numeric bounds and finite floats so server serialization never emits invalid frames.
     pub fn validate_finite(&self) -> Result<()> {
-        self.exposure.validate()
+        self.exposure.validate()?;
+        if let Some(pic) = &self.picture {
+            pic.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -474,9 +563,12 @@ pub struct CameraStatusPayload {
     /// Live focus mode string from the camera status WebSocket, if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_mode: Option<String>,
-    /// Live AI tracking mode string from the camera status WebSocket, if known.
+    /// Live AI tracking mode string from the camera status WebSocket (e.g. `"none"`), if known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_mode: Option<String>,
+    /// Live landscape/portrait barrel orientation from the camera status WebSocket, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<Orientation>,
 }
 
 impl CameraStatusPayload {

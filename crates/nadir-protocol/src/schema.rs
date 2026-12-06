@@ -46,6 +46,10 @@ mod tests {
         assert!(client_json.contains("\"recall_shot\""));
         assert!(client_json.contains("\"set_axis_lock\""));
         assert!(client_json.contains("\"nudge\""));
+        assert!(client_json.contains("\"set_orientation\""));
+        assert!(client_json.contains("\"set_ai_mode\""));
+        assert!(client_json.contains("\"PictureSettings\""));
+        assert!(client_json.contains("\"AntiFlickerMode\""));
         assert!(client_json.contains("\"sleep\""));
         assert!(client_json.contains("\"wake\""));
 

@@ -34,7 +34,7 @@ Every message in both directions is a JSON object with a required integer `"v": 
 | `type` | Both | string | Yes | Command or event name (`snake_case`). |
 | `request_id` | Both | string (`1..=128` chars) | No | Optional client-chosen non-whitespace correlation ID echoed on the resulting `ack` or `error` frame. |
 
-**Compatibility policy (v1):** Adding new optional fields to existing objects is backwards-compatible — clients must ignore unknown fields. Adding new command/event `"type"` variants or new enum values is a breaking change that increments `v`.
+**Compatibility policy (v1, starting with `0.1.0`):** Adding new optional fields to existing objects is backwards-compatible — clients must ignore unknown fields. Adding new command/event `"type"` variants or new enum values is a breaking change that increments `v`.
 
 **Schema vs. runtime validation:** The exported Draft 2020-12 JSON Schemas enforce structure, types, required keys, `uniqueItems` on `reorder_shots`, and static numeric bounds. The server additionally enforces semantic and cross-field rules at runtime: rejecting duplicate JSON keys and float `"v"` values (e.g. `1.0`), rejecting whitespace-only names or `request_id`s, requiring at least one group in `set_image`, enforcing per-axis `nudge.speed` limits, requiring `focus_position` in `1..=100` for manual (`"mf"`) focus, and rejecting non-finite numbers.
 
@@ -235,21 +235,45 @@ Set global roll trim (`-10.0..=10.0` degrees). Firmware rounds to `0.1°` and Na
 ### Image Controls
 
 #### `set_image`
-Update one or more camera image control groups (`exposure`, `white_balance`, `focus`). At least one top-level group must be present. Each supplied group replaces that full group on the camera (omitted top-level groups are left unchanged); read the current `image` snapshot from `camera_status` first if you only want to change one field within a group.
+Update one or more camera image controls (`exposure`, `white_balance`, `focus`, `picture`, `mirror`, `anti_flicker`, `hdr`). At least one top-level field must be present. Each supplied object group replaces that full group on the camera (omitted top-level fields are left unchanged); read the current `image` snapshot from `camera_status` first if you only want to change one field within a group.
 
 | Field | Type | Required | Constraints / Notes |
 |---|---|---|---|
 | `exposure` | object | No | `{ auto, mode, compensate, iso_min?, iso_max?, shutter_max?, shutter_value?, iso? }` (`auto`, `mode`, and finite `compensate` required) |
 | `white_balance` | object | No | `{ mode, color }` (`mode: 0` = auto; in manual mode `color` must be in `2000..=10000` K) |
 | `focus` | object | No | `{ focus_mode, auto_focus_mode, focus_position }` (all three required; `focus_mode` non-empty e.g. `"afs"`, `"afc"`, `"mf"`; `focus_position` in `1..=100` for `"mf"`, `0..=100` otherwise) |
+| `picture` | object | No | `{ mode, luma, contrast, saturation, sharpness, tone }` (all six required, each in `0..=100`; `mode` selects style preset / manual tuning) |
+| `mirror` | boolean | No | Horizontal flip toggle |
+| `anti_flicker` | string | No | Line-frequency mode: `"off"`, `"hz50"`, or `"hz60"` |
+| `hdr` | boolean | No | HDR toggle. On Tail 2 firmware, HDR is mutually exclusive with Night View (`night_mode`, reported read-only in `camera_status.image`) and requires frame rate ≤ 30 fps; enabling `hdr` while either interlock is active fails with `camera_error`. |
 
 ```json
 {
   "v": 1,
   "type": "set_image",
   "white_balance": {"mode": 1, "color": 5200},
-  "focus": {"focus_mode": "afs", "auto_focus_mode": "global", "focus_position": 50}
+  "picture": {"mode": 1, "luma": 52, "contrast": 50, "saturation": 50, "sharpness": 55, "tone": 50},
+  "mirror": false,
+  "anti_flicker": "hz60"
 }
+```
+
+---
+
+### Orientation and AI Tracking
+
+#### `set_orientation`
+Rotate the Tail 2's motorized lens barrel 90° between landscape and portrait (`"landscape"` or `"portrait"`). This rotates the physical PTZR head (it does not change USB/output mode); saved shots assume the orientation they were captured in.
+
+```json
+{"v": 1, "type": "set_orientation", "orientation": "portrait"}
+```
+
+#### `set_ai_mode`
+Set the camera's AI tracking mode (`1..=64` non-whitespace characters; e.g. `"none"` to turn tracking off). Enabling an active AI tracking mode lets camera firmware drive the gimbal autonomously; `nadir-app` disables AI tracking before shot recalls or continuous jogs so firmware tracking does not fight manual moves.
+
+```json
+{"v": 1, "type": "set_ai_mode", "mode": "none"}
 ```
 
 ---
@@ -363,12 +387,13 @@ Live camera connection, power state (`"awake"`, `"hibernating"`, `"unreachable"`
     "attitude": "REMO_BASE_HOOKS"
   },
   "focus_mode": "afs",
-  "ai_mode": "none"
+  "ai_mode": "none",
+  "orientation": "landscape"
 }
 ```
 
 #### `moving`
-Indicates whether camera motion or a power transition is currently in progress. `reason` is one of `"recall"`, `"jog"`, `"nudge"`, `"zoom"`, `"roll"`, `"wake"`, `"sleep"` (omitted when `moving` is `false`).
+Indicates whether camera motion or a power transition is currently in progress. `reason` is one of `"recall"`, `"jog"`, `"nudge"`, `"zoom"`, `"roll"`, `"orientation"`, `"wake"`, `"sleep"` (omitted when `moving` is `false`).
 
 ```json
 {"v": 1, "type": "moving", "moving": true, "reason": "recall"}

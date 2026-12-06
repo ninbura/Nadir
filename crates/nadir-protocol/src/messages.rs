@@ -11,10 +11,11 @@ use uuid::Uuid;
 
 use crate::error::{ProtocolError, Result};
 use crate::types::{
-    AxisLock, CameraStatusPayload, ErrorCode, ExposureSettings, FocusSettings,
-    HARDWARE_PRESET_SLOT_MAX, HTTP_ZOOM_SPEED_MAX, MAX_REQUEST_ID_LEN, MotionReason, NudgeAxis,
-    ROLL_BIAS_MAX, ROLL_BIAS_MIN, RecallSummary, Shot, VISCA_SPEED_MAX, VISCA_SPEED_MIN,
-    WhiteBalanceSettings, ZOOM_MAX, ZOOM_MIN,
+    AntiFlickerMode, AxisLock, CameraStatusPayload, ErrorCode, ExposureSettings, FocusSettings,
+    HARDWARE_PRESET_SLOT_MAX, HTTP_ZOOM_SPEED_MAX, MAX_AI_MODE_LEN, MAX_REQUEST_ID_LEN,
+    MotionReason, NudgeAxis, Orientation, PictureSettings, ROLL_BIAS_MAX, ROLL_BIAS_MIN,
+    RecallSummary, Shot, VISCA_SPEED_MAX, VISCA_SPEED_MIN, WhiteBalanceSettings, ZOOM_MAX,
+    ZOOM_MIN,
 };
 use crate::version::{PROTOCOL_VERSION, ProtocolVersion};
 
@@ -216,9 +217,9 @@ pub enum Command {
         #[schemars(range(min = -10.0, max = 10.0))]
         angle: f64,
     },
-    /// Update one or more camera image control groups (exposure, white balance, focus).
+    /// Update one or more camera image controls (exposure, white balance, focus, picture tuning, mirror, anti-flicker, HDR).
     ///
-    /// Each supplied group replaces that full group on the camera; omitted groups are left unchanged.
+    /// Each supplied object replaces that full group on the camera; omitted top-level fields are left unchanged.
     SetImage {
         /// Optional complete exposure settings object to apply.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +230,29 @@ pub enum Command {
         /// Optional complete focus settings object to apply.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         focus: Option<FocusSettings>,
+        /// Optional complete picture/color tuning settings (`screen`) to apply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<PictureSettings>,
+        /// Optional horizontal mirror toggle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror: Option<bool>,
+        /// Optional anti-flicker line-frequency mode (`off`, `hz50`, `hz60`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anti_flicker: Option<AntiFlickerMode>,
+        /// Optional HDR toggle (camera firmware interlocks HDR with Night View and frame rate <= 30 fps).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hdr: Option<bool>,
+    },
+    /// Switch the camera's motorized lens barrel between landscape and 90° portrait orientation.
+    SetOrientation {
+        /// Target orientation (`landscape` or `portrait`).
+        orientation: Orientation,
+    },
+    /// Set the camera's AI tracking mode (e.g. `"none"` to disable tracking).
+    SetAiMode {
+        /// Firmware AI workmode string (`1..=64` non-whitespace characters).
+        #[schemars(length(min = 1, max = 64))]
+        mode: String,
     },
     /// Put the camera into Ethernet soft-hibernate (`POST /camera/sdk/poweroff`).
     ///
@@ -268,6 +292,8 @@ impl Command {
             Self::SetZoom { .. } => "set_zoom",
             Self::SetRoll { .. } => "set_roll",
             Self::SetImage { .. } => "set_image",
+            Self::SetOrientation { .. } => "set_orientation",
+            Self::SetAiMode { .. } => "set_ai_mode",
             Self::Sleep => "sleep",
             Self::Wake { .. } => "wake",
         }
@@ -282,6 +308,7 @@ impl Command {
             | Self::DeleteShot { .. }
             | Self::SetBootShot { .. }
             | Self::SetAxisLock { .. }
+            | Self::SetOrientation { .. }
             | Self::Stop
             | Self::Sleep
             | Self::Wake { .. } => Ok(()),
@@ -395,11 +422,21 @@ impl Command {
                 exposure,
                 white_balance,
                 focus,
+                picture,
+                mirror,
+                anti_flicker,
+                hdr,
             } => {
-                if exposure.is_none() && white_balance.is_none() && focus.is_none() {
+                if exposure.is_none()
+                    && white_balance.is_none()
+                    && focus.is_none()
+                    && picture.is_none()
+                    && mirror.is_none()
+                    && anti_flicker.is_none()
+                    && hdr.is_none()
+                {
                     return Err(ProtocolError::InvalidParameter(
-                        "set_image requires at least one of exposure, white_balance, or focus"
-                            .to_owned(),
+                        "set_image requires at least one setting field".to_owned(),
                     ));
                 }
                 if let Some(exp) = exposure {
@@ -410,6 +447,22 @@ impl Command {
                 }
                 if let Some(f) = focus {
                     f.validate()?;
+                }
+                if let Some(pic) = picture {
+                    pic.validate()?;
+                }
+                Ok(())
+            }
+            Self::SetAiMode { mode } => {
+                if mode.trim().is_empty() {
+                    return Err(ProtocolError::InvalidParameter(
+                        "ai mode must not be empty".to_owned(),
+                    ));
+                }
+                if mode.chars().count() > MAX_AI_MODE_LEN {
+                    return Err(ProtocolError::InvalidParameter(format!(
+                        "ai mode exceeds maximum length of {MAX_AI_MODE_LEN} characters"
+                    )));
                 }
                 Ok(())
             }
@@ -848,6 +901,23 @@ mod tests {
                     auto_focus_mode: "global".to_owned(),
                     focus_position: 65,
                 }),
+                picture: Some(PictureSettings {
+                    mode: 1,
+                    luma: 52,
+                    contrast: 50,
+                    saturation: 48,
+                    sharpness: 55,
+                    tone: 50,
+                }),
+                mirror: Some(false),
+                anti_flicker: Some(AntiFlickerMode::Hz60),
+                hdr: Some(false),
+            },
+            Command::SetOrientation {
+                orientation: Orientation::Portrait,
+            },
+            Command::SetAiMode {
+                mode: "none".to_owned(),
             },
             Command::Sleep,
             Command::Wake {
@@ -929,11 +999,22 @@ mod tests {
                     exposure: shot.exposure.clone().unwrap(),
                     balance: shot.white_balance.clone().unwrap(),
                     focus: shot.focus.clone().unwrap(),
-                    mirror: false,
-                    anti_flicker: 0,
+                    picture: Some(PictureSettings {
+                        mode: 0,
+                        luma: 50,
+                        contrast: 50,
+                        saturation: 50,
+                        sharpness: 50,
+                        tone: 50,
+                    }),
+                    mirror: Some(false),
+                    anti_flicker: Some(AntiFlickerMode::Off),
+                    hdr: Some(false),
+                    night_mode: Some(false),
                 }),
                 focus_mode: Some("afs".to_owned()),
                 ai_mode: Some("none".to_owned()),
+                orientation: Some(Orientation::Landscape),
             })),
             Event::Moving {
                 moving: true,
@@ -1118,6 +1199,38 @@ mod tests {
             )
             .is_err()
         );
+        // Picture mode and sliders must be in 0..=100; standalone image toggles are valid.
+        assert!(
+            ClientMessage::from_json_str(
+                r#"{"v":1,"type":"set_image","picture":{"mode":101,"luma":50,"contrast":50,"saturation":50,"sharpness":50,"tone":50}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            ClientMessage::from_json_str(
+                r#"{"v":1,"type":"set_image","picture":{"mode":1,"luma":101,"contrast":50,"saturation":50,"sharpness":50,"tone":50}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            ClientMessage::from_json_str(
+                r#"{"v":1,"type":"set_image","mirror":true,"anti_flicker":"hz60"}"#
+            )
+            .is_ok()
+        );
+        assert!(
+            ClientMessage::from_json_str(r#"{"v":1,"type":"set_ai_mode","mode":"   "}"#).is_err()
+        );
+        let long_ai = ClientMessage::new(Command::SetAiMode {
+            mode: "a".repeat(65),
+        });
+        assert!(long_ai.validate().is_err());
+        assert!(
+            ClientMessage::from_json_str(
+                r#"{"v":1,"type":"set_orientation","orientation":"portrait"}"#
+            )
+            .is_ok()
+        );
 
         let dup_id = Uuid::new_v4();
         let dup_reorder = ClientMessage::new(Command::ReorderShots {
@@ -1192,5 +1305,31 @@ mod tests {
             }),
         });
         assert!(bad_recall.to_json_string().is_err());
+
+        // Server serialization must also reject out-of-range picture sliders in camera_status.
+        let shot = sample_shot();
+        let bad_picture = ServerMessage::new(Event::CameraStatus(Box::new(CameraStatusPayload {
+            connected: true,
+            power_state: PowerState::Awake,
+            image: Some(ImageSettings {
+                exposure: shot.exposure.unwrap(),
+                balance: shot.white_balance.unwrap(),
+                focus: shot.focus.unwrap(),
+                picture: Some(PictureSettings {
+                    mode: 0,
+                    luma: 101,
+                    contrast: 50,
+                    saturation: 50,
+                    sharpness: 50,
+                    tone: 50,
+                }),
+                mirror: None,
+                anti_flicker: None,
+                hdr: None,
+                night_mode: None,
+            }),
+            ..CameraStatusPayload::default()
+        })));
+        assert!(bad_picture.to_json_string().is_err());
     }
 }

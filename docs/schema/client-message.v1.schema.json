@@ -405,9 +405,20 @@
       ]
     },
     {
-      "description": "Update one or more camera image control groups (exposure, white balance, focus).\n\nEach supplied group replaces that full group on the camera; omitted groups are left unchanged.",
+      "description": "Update one or more camera image controls (exposure, white balance, focus, picture tuning, mirror, anti-flicker, HDR).\n\nEach supplied object replaces that full group on the camera; omitted top-level fields are left unchanged.",
       "type": "object",
       "properties": {
+        "anti_flicker": {
+          "description": "Optional anti-flicker line-frequency mode (`off`, `hz50`, `hz60`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AntiFlickerMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "exposure": {
           "description": "Optional complete exposure settings object to apply.",
           "anyOf": [
@@ -424,6 +435,31 @@
           "anyOf": [
             {
               "$ref": "#/$defs/FocusSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hdr": {
+          "description": "Optional HDR toggle (camera firmware interlocks HDR with Night View and frame rate <= 30 fps).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "mirror": {
+          "description": "Optional horizontal mirror toggle.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "picture": {
+          "description": "Optional complete picture/color tuning settings (`screen`) to apply.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PictureSettings"
             },
             {
               "type": "null"
@@ -448,6 +484,44 @@
       },
       "required": [
         "type"
+      ]
+    },
+    {
+      "description": "Switch the camera's motorized lens barrel between landscape and 90° portrait orientation.",
+      "type": "object",
+      "properties": {
+        "orientation": {
+          "description": "Target orientation (`landscape` or `portrait`).",
+          "$ref": "#/$defs/Orientation"
+        },
+        "type": {
+          "type": "string",
+          "const": "set_orientation"
+        }
+      },
+      "required": [
+        "type",
+        "orientation"
+      ]
+    },
+    {
+      "description": "Set the camera's AI tracking mode (e.g. `\"none\"` to disable tracking).",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "Firmware AI workmode string (`1..=64` non-whitespace characters).",
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "const": "set_ai_mode"
+        }
+      },
+      "required": [
+        "type",
+        "mode"
       ]
     },
     {
@@ -491,6 +565,26 @@
     "v"
   ],
   "$defs": {
+    "AntiFlickerMode": {
+      "description": "Anti-flicker line-frequency mode for artificial lighting.",
+      "oneOf": [
+        {
+          "description": "Anti-flicker disabled.",
+          "type": "string",
+          "const": "off"
+        },
+        {
+          "description": "50 Hz mains frequency.",
+          "type": "string",
+          "const": "hz50"
+        },
+        {
+          "description": "60 Hz mains frequency.",
+          "type": "string",
+          "const": "hz60"
+        }
+      ]
+    },
     "AxisLock": {
       "description": "Single-axis lock mode for continuous joystick and gamepad input.",
       "oneOf": [
@@ -631,6 +725,77 @@
           "type": "string",
           "const": "zoom"
         }
+      ]
+    },
+    "Orientation": {
+      "description": "Motorized lens barrel orientation (Tail 2 PTZR landscape/portrait switch).",
+      "oneOf": [
+        {
+          "description": "Standard horizontal landscape orientation.",
+          "type": "string",
+          "const": "landscape"
+        },
+        {
+          "description": "Vertical 90° portrait orientation.",
+          "type": "string",
+          "const": "portrait"
+        }
+      ]
+    },
+    "PictureSettings": {
+      "description": "Picture and color tuning settings mirroring Tail 2 `/camera/sdk/image` (`screen` object).\n\nSent as a complete group in `set_image` so partial updates do not silently reset sliders.",
+      "type": "object",
+      "properties": {
+        "contrast": {
+          "description": "Contrast (`0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "luma": {
+          "description": "Brightness (`luma`, `0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "mode": {
+          "description": "Image style mode index (`0..=100`; `0` = standard, manual style mode unlocks custom sliders).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "saturation": {
+          "description": "Saturation (`0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "sharpness": {
+          "description": "Sharpness (`0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        },
+        "tone": {
+          "description": "Hue (`tone`, `0..=100`).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "mode",
+        "luma",
+        "contrast",
+        "saturation",
+        "sharpness",
+        "tone"
       ]
     },
     "ProtocolVersion": {
