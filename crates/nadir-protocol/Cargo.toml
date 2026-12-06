@@ -1,0 +1,21 @@
+[package]
+name = "nadir-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Local WebSocket API message types and JSON Schema for Nadir, an unofficial controller for OBSBOT Tail 2 cameras"
+
+[lints]
+workspace = true
+
+[dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
