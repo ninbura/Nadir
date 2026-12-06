@@ -598,6 +598,45 @@
       "type": "object"
     },
     {
+      "description": "Move pan and tilt to exact absolute angles in degrees over VISCA.",
+      "properties": {
+        "pan_deg": {
+          "description": "Target pan angle in degrees (`-150.0..=150.0`).",
+          "format": "double",
+          "maximum": 150.0,
+          "minimum": -150.0,
+          "type": "number"
+        },
+        "speed": {
+          "description": "Optional VISCA pan/tilt speed override (`1..=24`).",
+          "format": "uint8",
+          "maximum": 24,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tilt_deg": {
+          "description": "Target tilt angle in degrees (`-90.0..=90.0`; negative = downward on inverted mount).",
+          "format": "double",
+          "maximum": 90.0,
+          "minimum": -90.0,
+          "type": "number"
+        },
+        "type": {
+          "const": "set_pan_tilt",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "pan_deg",
+        "tilt_deg"
+      ],
+      "type": "object"
+    },
+    {
       "description": "Set zoom ratio (`1.0..=12.0`).\n\nWhen `speed` is omitted, uses VISCA direct zoom with verification; when `speed` (`0..=10`)\nis provided, uses smooth HTTP zoom at that speed.",
       "properties": {
         "ratio": {

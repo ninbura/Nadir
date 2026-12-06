@@ -461,6 +461,93 @@
       ],
       "type": "object"
     },
+    "LinkedCameraPose": {
+      "description": "One additional camera's pose linked to a multi-camera [`Shot`].",
+      "properties": {
+        "camera_id": {
+          "description": "Stable UUID of the linked camera profile.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "exposure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExposureSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional exposure settings applied on recall."
+        },
+        "focus": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FocusSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional focus settings applied on recall."
+        },
+        "pan_deg": {
+          "description": "Target pan angle in degrees (`-150.0..=150.0`).",
+          "format": "double",
+          "maximum": 150.0,
+          "minimum": -150.0,
+          "type": "number"
+        },
+        "roll_bias": {
+          "description": "Target global roll trim in degrees (`-10.0..=10.0`).",
+          "format": "double",
+          "maximum": 10.0,
+          "minimum": -10.0,
+          "type": "number"
+        },
+        "roll_joint_deg": {
+          "description": "Optional physical roll motor encoder angle (`x_joint_angle`) captured with the pose.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tilt_deg": {
+          "description": "Target tilt angle in degrees (`-90.0..=90.0`; negative = downward on inverted mount).",
+          "format": "double",
+          "maximum": 90.0,
+          "minimum": -90.0,
+          "type": "number"
+        },
+        "white_balance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WhiteBalanceSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional white balance settings applied on recall."
+        },
+        "zoom": {
+          "description": "Target zoom ratio (`1.0..=12.0`).",
+          "format": "double",
+          "maximum": 12.0,
+          "minimum": 1.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "camera_id",
+        "pan_deg",
+        "tilt_deg",
+        "zoom",
+        "roll_bias"
+      ],
+      "type": "object"
+    },
     "MotionReason": {
       "description": "Reason the camera is currently reported as moving.",
       "oneOf": [
@@ -665,6 +752,14 @@
     "Shot": {
       "description": "A saved camera framing preset stored by Nadir (unlimited count).",
       "properties": {
+        "camera_id": {
+          "description": "Optional owning camera profile UUID (`None` for legacy single-camera shots).",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "exposure": {
           "anyOf": [
             {
@@ -691,6 +786,13 @@
           "description": "Stable unique identifier for this shot.",
           "format": "uuid",
           "type": "string"
+        },
+        "linked_poses": {
+          "description": "Optional additional camera poses linked to this shot for synchronized multi-camera recall.",
+          "items": {
+            "$ref": "#/$defs/LinkedCameraPose"
+          },
+          "type": "array"
         },
         "name": {
           "description": "Human-readable shot name.",

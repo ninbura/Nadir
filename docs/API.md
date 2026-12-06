@@ -78,7 +78,7 @@ Request a fresh `camera_status`, `active_shot`, and `moving` snapshot.
 
 ### Shots (Unlimited Presets)
 
-Nadir stores unlimited shots in software (not limited to the camera's 3 hardware slots or OBSBOT Center's ±60° tilt cap). Each shot has a stable UUID (`id`), pan/tilt/zoom/`roll_bias`, optional motor-encoder `roll_joint_deg`, and optional exposure/white balance/focus settings.
+Nadir stores unlimited shots in software (not limited to the camera's 3 hardware slots or OBSBOT Center's ±60° tilt cap). Each shot has a stable UUID (`id`), pan/tilt/zoom/`roll_bias`, optional owning `camera_id`, optional `linked_poses` for synchronized multi-camera recalls, optional motor-encoder `roll_joint_deg`, and optional exposure/white balance/focus settings.
 
 #### `recall_shot`
 Recall a saved shot by UUID. Uses Nadir's hardware-verified motion sequence (optional fail-closed center-crossing arc over `(0°, -15°)`, final VISCA pan/tilt before zoom, simultaneous `roll_bias` with readback, and bounded motor-encoder roll trim).
@@ -212,7 +212,20 @@ Immediately stop any active continuous gimbal motion (guaranteed stop with retri
 
 ---
 
-### Zoom and Roll Trim
+### Pan/Tilt, Zoom, and Roll Trim
+
+#### `set_pan_tilt`
+Move pan and tilt to exact absolute angles in degrees over VISCA (respecting the configured center-crossing singularity arc).
+
+| Field | Type | Required | Constraints / Notes |
+|---|---|---|---|
+| `pan_deg` | number | Yes | Finite, `-150.0..=150.0` |
+| `tilt_deg` | number | Yes | Finite, `-90.0..=90.0` |
+| `speed` | integer | No | VISCA pan/tilt speed override (`1..=24`); uses config default if omitted |
+
+```json
+{"v": 1, "type": "set_pan_tilt", "pan_deg": 0.0, "tilt_deg": -30.0, "speed": 14}
+```
 
 #### `set_zoom`
 Set camera zoom ratio (`1.0..=12.0`).

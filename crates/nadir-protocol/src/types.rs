@@ -340,6 +340,81 @@ impl ImageSettings {
     }
 }
 
+/// One additional camera's pose linked to a multi-camera [`Shot`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkedCameraPose {
+    /// Stable UUID of the linked camera profile.
+    pub camera_id: Uuid,
+    /// Target pan angle in degrees (`-150.0..=150.0`).
+    #[schemars(range(min = -150.0, max = 150.0))]
+    pub pan_deg: f64,
+    /// Target tilt angle in degrees (`-90.0..=90.0`; negative = downward on inverted mount).
+    #[schemars(range(min = -90.0, max = 90.0))]
+    pub tilt_deg: f64,
+    /// Target zoom ratio (`1.0..=12.0`).
+    #[schemars(range(min = 1.0, max = 12.0))]
+    pub zoom: f64,
+    /// Target global roll trim in degrees (`-10.0..=10.0`).
+    #[schemars(range(min = -10.0, max = 10.0))]
+    pub roll_bias: f64,
+    /// Optional physical roll motor encoder angle (`x_joint_angle`) captured with the pose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_joint_deg: Option<f64>,
+    /// Optional exposure settings applied on recall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<ExposureSettings>,
+    /// Optional white balance settings applied on recall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub white_balance: Option<WhiteBalanceSettings>,
+    /// Optional focus settings applied on recall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<FocusSettings>,
+}
+
+impl LinkedCameraPose {
+    /// Validate finite numeric fields and mechanical bounds on this linked pose.
+    pub fn validate(&self) -> Result<()> {
+        if !self.pan_deg.is_finite() || !(-PAN_LIMIT_DEG..=PAN_LIMIT_DEG).contains(&self.pan_deg) {
+            return Err(ProtocolError::InvalidParameter(format!(
+                "linked pose pan_deg must be finite within [-{PAN_LIMIT_DEG}, {PAN_LIMIT_DEG}], got {}",
+                self.pan_deg
+            )));
+        }
+        if !self.tilt_deg.is_finite()
+            || !(-TILT_LIMIT_DEG..=TILT_LIMIT_DEG).contains(&self.tilt_deg)
+        {
+            return Err(ProtocolError::InvalidParameter(format!(
+                "linked pose tilt_deg must be finite within [-{TILT_LIMIT_DEG}, {TILT_LIMIT_DEG}], got {}",
+                self.tilt_deg
+            )));
+        }
+        if !self.zoom.is_finite() || !(ZOOM_MIN..=ZOOM_MAX).contains(&self.zoom) {
+            return Err(ProtocolError::InvalidParameter(format!(
+                "linked pose zoom must be finite within [{ZOOM_MIN}, {ZOOM_MAX}], got {}",
+                self.zoom
+            )));
+        }
+        if !self.roll_bias.is_finite() || !(ROLL_BIAS_MIN..=ROLL_BIAS_MAX).contains(&self.roll_bias)
+        {
+            return Err(ProtocolError::InvalidParameter(format!(
+                "linked pose roll_bias must be finite within [{ROLL_BIAS_MIN}, {ROLL_BIAS_MAX}], got {}",
+                self.roll_bias
+            )));
+        }
+        if let Some(j) = self.roll_joint_deg
+            && !j.is_finite()
+        {
+            return Err(ProtocolError::InvalidParameter(format!(
+                "linked pose roll_joint_deg must be finite, got {j}"
+            )));
+        }
+        if let Some(exp) = &self.exposure {
+            exp.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// A saved camera framing preset stored by Nadir (unlimited count).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Shot {
@@ -348,6 +423,9 @@ pub struct Shot {
     /// Human-readable shot name.
     #[schemars(length(min = 1))]
     pub name: String,
+    /// Optional owning camera profile UUID (`None` for legacy single-camera shots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<Uuid>,
     /// Target pan angle in degrees (`-150.0..=150.0`).
     #[schemars(range(min = -150.0, max = 150.0))]
     pub pan_deg: f64,
@@ -372,6 +450,9 @@ pub struct Shot {
     /// Optional focus settings applied on recall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<FocusSettings>,
+    /// Optional additional camera poses linked to this shot for synchronized multi-camera recall.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_poses: Vec<LinkedCameraPose>,
 }
 
 impl Shot {
@@ -418,6 +499,27 @@ impl Shot {
         }
         if let Some(exp) = &self.exposure {
             exp.validate()?;
+        }
+        if self.camera_id.is_none() && !self.linked_poses.is_empty() {
+            return Err(ProtocolError::InvalidParameter(
+                "shot with linked_poses must specify a primary camera_id".to_owned(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.linked_poses.len());
+        for linked in &self.linked_poses {
+            if self.camera_id == Some(linked.camera_id) {
+                return Err(ProtocolError::InvalidParameter(format!(
+                    "linked pose camera_id {} duplicates primary shot camera_id",
+                    linked.camera_id
+                )));
+            }
+            if !seen.insert(linked.camera_id) {
+                return Err(ProtocolError::InvalidParameter(format!(
+                    "duplicate linked pose camera_id {}",
+                    linked.camera_id
+                )));
+            }
+            linked.validate()?;
         }
         Ok(())
     }

@@ -13,9 +13,9 @@ use crate::error::{ProtocolError, Result};
 use crate::types::{
     AntiFlickerMode, AxisLock, CameraStatusPayload, ErrorCode, ExposureSettings, FocusSettings,
     HARDWARE_PRESET_SLOT_MAX, HTTP_ZOOM_SPEED_MAX, MAX_AI_MODE_LEN, MAX_REQUEST_ID_LEN,
-    MotionReason, NudgeAxis, Orientation, PictureSettings, ROLL_BIAS_MAX, ROLL_BIAS_MIN,
-    RecallSummary, Shot, VISCA_SPEED_MAX, VISCA_SPEED_MIN, WhiteBalanceSettings, ZOOM_MAX,
-    ZOOM_MIN,
+    MotionReason, NudgeAxis, Orientation, PAN_LIMIT_DEG, PictureSettings, ROLL_BIAS_MAX,
+    ROLL_BIAS_MIN, RecallSummary, Shot, TILT_LIMIT_DEG, VISCA_SPEED_MAX, VISCA_SPEED_MIN,
+    WhiteBalanceSettings, ZOOM_MAX, ZOOM_MIN,
 };
 use crate::version::{PROTOCOL_VERSION, ProtocolVersion};
 
@@ -198,6 +198,19 @@ pub enum Command {
     },
     /// Immediately stop any active continuous gimbal motion (guaranteed stop with retries).
     Stop,
+    /// Move pan and tilt to exact absolute angles in degrees over VISCA.
+    SetPanTilt {
+        /// Target pan angle in degrees (`-150.0..=150.0`).
+        #[schemars(range(min = -150.0, max = 150.0))]
+        pan_deg: f64,
+        /// Target tilt angle in degrees (`-90.0..=90.0`; negative = downward on inverted mount).
+        #[schemars(range(min = -90.0, max = 90.0))]
+        tilt_deg: f64,
+        /// Optional VISCA pan/tilt speed override (`1..=24`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 24))]
+        speed: Option<u8>,
+    },
     /// Set zoom ratio (`1.0..=12.0`).
     ///
     /// When `speed` is omitted, uses VISCA direct zoom with verification; when `speed` (`0..=10`)
@@ -289,6 +302,7 @@ impl Command {
             Self::SetAxisLock { .. } => "set_axis_lock",
             Self::Nudge { .. } => "nudge",
             Self::Stop => "stop",
+            Self::SetPanTilt { .. } => "set_pan_tilt",
             Self::SetZoom { .. } => "set_zoom",
             Self::SetRoll { .. } => "set_roll",
             Self::SetImage { .. } => "set_image",
@@ -392,6 +406,30 @@ impl Command {
                         ));
                     }
                     _ => {}
+                }
+                Ok(())
+            }
+            Self::SetPanTilt {
+                pan_deg,
+                tilt_deg,
+                speed,
+            } => {
+                if !pan_deg.is_finite() || !(-PAN_LIMIT_DEG..=PAN_LIMIT_DEG).contains(pan_deg) {
+                    return Err(ProtocolError::InvalidParameter(format!(
+                        "pan_deg must be finite within [-{PAN_LIMIT_DEG}, {PAN_LIMIT_DEG}], got {pan_deg}"
+                    )));
+                }
+                if !tilt_deg.is_finite() || !(-TILT_LIMIT_DEG..=TILT_LIMIT_DEG).contains(tilt_deg) {
+                    return Err(ProtocolError::InvalidParameter(format!(
+                        "tilt_deg must be finite within [-{TILT_LIMIT_DEG}, {TILT_LIMIT_DEG}], got {tilt_deg}"
+                    )));
+                }
+                if let Some(s) = *speed
+                    && !(VISCA_SPEED_MIN..=VISCA_SPEED_MAX).contains(&s)
+                {
+                    return Err(ProtocolError::InvalidParameter(format!(
+                        "set_pan_tilt speed must be within [{VISCA_SPEED_MIN}, {VISCA_SPEED_MAX}], got {s}"
+                    )));
                 }
                 Ok(())
             }
@@ -796,6 +834,7 @@ mod tests {
         Shot {
             id: Uuid::nil(),
             name: "Desk Top-Down".to_owned(),
+            camera_id: None,
             pan_deg: 0.0,
             tilt_deg: -78.0,
             zoom: 2.4,
@@ -820,6 +859,7 @@ mod tests {
                 auto_focus_mode: "global".to_owned(),
                 focus_position: 50,
             }),
+            linked_poses: Vec::new(),
         }
     }
 
