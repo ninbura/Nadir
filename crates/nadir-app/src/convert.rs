@@ -3,12 +3,14 @@
 use nadir_core::{
     AxisLock as CoreAxisLock, Error as CoreError, ExposureSettings as CoreExposure,
     FocusSettings as CoreFocus, GimbalTelemetry as CoreTelemetry, ImageSettings as CoreImage,
-    PowerState as CorePowerState, RecallReport as CoreRecallReport, ScreenSettings as CoreScreen,
-    Shot as CoreShot, WhiteBalanceSettings as CoreWhiteBalance,
+    LinkedCameraPose as CoreLinkedPose, PowerState as CorePowerState,
+    RecallReport as CoreRecallReport, ScreenSettings as CoreScreen, Shot as CoreShot,
+    WhiteBalanceSettings as CoreWhiteBalance,
 };
 use nadir_protocol::{
     AntiFlickerMode, AxisLock, ErrorCode, ExposureSettings, FocusSettings, GimbalTelemetry,
-    ImageSettings, PictureSettings, PowerState, RecallSummary, Shot, WhiteBalanceSettings,
+    ImageSettings, LinkedCameraPose, PictureSettings, PowerState, RecallSummary, Shot,
+    WhiteBalanceSettings,
 };
 
 pub fn axis_lock_from_wire(v: AxisLock) -> CoreAxisLock {
@@ -138,10 +140,9 @@ pub fn image_to_wire(v: &CoreImage) -> ImageSettings {
     }
 }
 
-pub fn shot_to_wire(v: &CoreShot) -> Shot {
-    Shot {
-        id: v.id,
-        name: v.name.clone(),
+pub fn linked_pose_to_wire(v: &CoreLinkedPose) -> LinkedCameraPose {
+    LinkedCameraPose {
+        camera_id: v.camera_id,
         pan_deg: v.pan_deg,
         tilt_deg: v.tilt_deg,
         zoom: v.zoom,
@@ -150,6 +151,23 @@ pub fn shot_to_wire(v: &CoreShot) -> Shot {
         exposure: v.exposure.as_ref().map(exposure_to_wire),
         white_balance: v.white_balance.as_ref().map(white_balance_to_wire),
         focus: v.focus.as_ref().map(focus_to_wire),
+    }
+}
+
+pub fn shot_to_wire(v: &CoreShot) -> Shot {
+    Shot {
+        id: v.id,
+        name: v.name.clone(),
+        camera_id: v.camera_id,
+        pan_deg: v.pan_deg,
+        tilt_deg: v.tilt_deg,
+        zoom: v.zoom,
+        roll_bias: v.roll_bias,
+        roll_joint_deg: v.roll_joint_deg,
+        exposure: v.exposure.as_ref().map(exposure_to_wire),
+        white_balance: v.white_balance.as_ref().map(white_balance_to_wire),
+        focus: v.focus.as_ref().map(focus_to_wire),
+        linked_poses: v.linked_poses.iter().map(linked_pose_to_wire).collect(),
     }
 }
 
@@ -215,6 +233,7 @@ mod tests {
         let shot = CoreShot {
             id: Uuid::new_v4(),
             name: "Desk".to_owned(),
+            camera_id: None,
             pan_deg: 2.25,
             tilt_deg: -78.0,
             zoom: 2.4,
@@ -239,6 +258,7 @@ mod tests {
                 auto_focus_mode: "global".to_owned(),
                 focus_position: 75,
             }),
+            linked_poses: Vec::new(),
         };
         let wire = shot_to_wire(&shot);
         assert!(wire.validate().is_ok());

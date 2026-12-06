@@ -182,19 +182,37 @@ impl Render for VirtualJoystick {
         let deadzone_diam = PAD_SIZE_PX * DEADZONE_FRAC * 2.0;
         let deadzone_offset = (PAD_SIZE_PX - deadzone_diam) * 0.5;
 
+        let is_dark = theme.is_dark();
+        let neutral_rail = if is_dark {
+            rgba(0xffffff26)
+        } else {
+            rgba(0x0f172a28)
+        };
+        let dim_rail = if is_dark {
+            rgba(0xffffff0c)
+        } else {
+            rgba(0x0f172a0f)
+        };
+        let deadzone_border = if is_dark {
+            rgba(0xffffff38)
+        } else {
+            rgba(0x0f172a38)
+        };
+        let accent_color: gpui_kit::Hsla = theme.primary;
+
         let pan_rail_color = match self.axis_lock {
-            AxisLock::PanOnly => rgb(0x38bdf8),
-            AxisLock::Free => rgba(0xffffff22),
-            AxisLock::TiltOnly => rgba(0xffffff0c),
+            AxisLock::PanOnly => accent_color,
+            AxisLock::Free => neutral_rail.into(),
+            AxisLock::TiltOnly => dim_rail.into(),
         };
         let tilt_rail_color = match self.axis_lock {
-            AxisLock::TiltOnly => rgb(0x38bdf8),
-            AxisLock::Free => rgba(0xffffff22),
-            AxisLock::PanOnly => rgba(0xffffff0c),
+            AxisLock::TiltOnly => accent_color,
+            AxisLock::Free => neutral_rail.into(),
+            AxisLock::PanOnly => dim_rail.into(),
         };
 
         let knob_bg = if self.dragging {
-            rgb(0x38bdf8).into()
+            theme.primary_hover
         } else {
             theme.primary
         };
@@ -216,10 +234,10 @@ impl Render for VirtualJoystick {
                     .w(px(PAD_SIZE_PX))
                     .h(px(PAD_SIZE_PX))
                     .rounded_full()
-                    .bg(theme.secondary)
+                    .bg(theme.background)
                     .border_2()
                     .border_color(if self.dragging {
-                        rgb(0x38bdf8).into()
+                        accent_color
                     } else {
                         theme.border
                     })
@@ -286,7 +304,7 @@ impl Render for VirtualJoystick {
                             .h(px(deadzone_diam))
                             .rounded_full()
                             .border_1()
-                            .border_color(rgba(0xffffff33)),
+                            .border_color(deadzone_border),
                     )
                     // Draggable thumb knob
                     .child(

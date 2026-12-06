@@ -16,11 +16,13 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+ccap-rs.workspace = true
 clap.workspace = true
 directories.workspace = true
 futures-util.workspace = true
 gilrs.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
 nadir-core = { path = "../nadir-core" }
 nadir-protocol = { path = "../nadir-protocol" }
 serde.workspace = true
