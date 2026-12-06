@@ -2,6 +2,7 @@
 
 mod backend;
 mod convert;
+mod gamepad;
 mod instance;
 mod server;
 mod ui;
@@ -18,8 +19,23 @@ use nadir_core::{Config, ShotStore};
 use tracing_subscriber::EnvFilter;
 
 use crate::backend::BackendRuntime;
+use crate::gamepad::GamepadRuntime;
 use crate::instance::InstanceGuard;
 use crate::ui::NadirView;
+
+/// Owns both background runtimes and guarantees the gamepad thread shuts down (stopping any
+/// gamepad-owned jog) before the Tokio backend tears down.
+struct AppRuntimes {
+    gamepad: GamepadRuntime,
+    backend: BackendRuntime,
+}
+
+impl AppRuntimes {
+    fn shutdown(self) {
+        self.gamepad.shutdown();
+        self.backend.shutdown();
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -106,7 +122,16 @@ fn main() -> Result<()> {
 
     let _instance_guard = InstanceGuard::acquire_default()?;
     let runtime = BackendRuntime::start(config, config_path, store)?;
-    let api_addr = runtime.handle().api_addr();
+    let handle = runtime.handle();
+    if cli.headless {
+        handle.set_gamepad_background_input(true);
+    }
+    let gamepad = GamepadRuntime::start(handle.clone());
+    let runtimes = AppRuntimes {
+        gamepad,
+        backend: runtime,
+    };
+    let api_addr = handle.api_addr();
     tracing::info!("Nadir local API ready at ws://{api_addr}/ws");
 
     if cli.headless {
@@ -116,12 +141,11 @@ fn main() -> Result<()> {
             .build()
             .context("creating signal runtime")?;
         rt.block_on(wait_for_termination_signal());
-        runtime.shutdown();
+        runtimes.shutdown();
         return Ok(());
     }
 
-    let handle = runtime.handle();
-    let runtime_slot = Arc::new(Mutex::new(Some(runtime)));
+    let runtime_slot = Arc::new(Mutex::new(Some(runtimes)));
     let quit_slot = Arc::clone(&runtime_slot);
 
     gpui_kit::application()
