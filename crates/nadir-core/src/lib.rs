@@ -9,7 +9,7 @@ pub mod shot;
 pub mod visca;
 pub mod ws;
 
-pub use config::Config;
+pub use config::{AppTheme, CameraProfile, Config};
 pub use error::{Error, Result};
 pub use http::{
     CameraPreset, DeviceInfo, ExposureSettings, FocusSettings, GimbalTelemetry, HttpClient,
@@ -19,6 +19,6 @@ pub use motion::{
     AxisLock, CameraController, JogInput, JogMapping, JogSession, RecallOptions, RecallReport,
     wake_camera,
 };
-pub use shot::{Shot, ShotStore};
+pub use shot::{LinkedCameraPose, Shot, ShotStore};
 pub use visca::{PanTiltPosition, ViscaTransport};
 pub use ws::{StatusSnapshot, StatusWatcher};
