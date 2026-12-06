@@ -1,0 +1,664 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ClientMessage",
+  "description": "Envelope for every client-to-server WebSocket text frame (`\"v\": 1`).",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "description": "Optional client-supplied correlation identifier echoed on `ack` and `error` replies.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 128,
+      "minLength": 1
+    },
+    "v": {
+      "description": "Wire protocol version tag (must be `1`).",
+      "$ref": "#/$defs/ProtocolVersion"
+    }
+  },
+  "oneOf": [
+    {
+      "description": "Request the current ordered list of saved shots (`shots` event).",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "list_shots"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Request a fresh `camera_status`, `active_shot`, and `moving` snapshot.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "get_status"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Recall a saved shot by UUID.",
+      "type": "object",
+      "properties": {
+        "apply_image_settings": {
+          "description": "Override whether saved exposure/WB/focus settings on the shot are applied.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Stable UUID of the shot to recall.",
+          "type": "string",
+          "format": "uuid"
+        },
+        "speed": {
+          "description": "Optional VISCA pan/tilt speed override (`1..=24`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 24,
+          "minimum": 1
+        },
+        "type": {
+          "type": "string",
+          "const": "recall_shot"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    {
+      "description": "Capture the camera's current pose as a new shot (or update an existing shot with the same name).",
+      "type": "object",
+      "properties": {
+        "include_image_settings": {
+          "description": "Whether to also capture current exposure, white balance, and focus settings.",
+          "type": "boolean",
+          "default": false
+        },
+        "name": {
+          "description": "Human-readable shot name (trimmed; must be non-empty).",
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "const": "save_shot"
+        }
+      },
+      "required": [
+        "type",
+        "name"
+      ]
+    },
+    {
+      "description": "Overwrite an existing shot's saved pose with the camera's current pose.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Stable UUID of the existing shot to update.",
+          "type": "string",
+          "format": "uuid"
+        },
+        "include_image_settings": {
+          "description": "`true` captures current image settings, `false` clears them, `null`/omitted re-captures if previously stored.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string",
+          "const": "update_shot"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    {
+      "description": "Rename an existing shot without changing its UUID or pose.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Stable UUID of the shot to rename.",
+          "type": "string",
+          "format": "uuid"
+        },
+        "name": {
+          "description": "New non-empty shot name.",
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "type": "string",
+          "const": "rename_shot"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "name"
+      ]
+    },
+    {
+      "description": "Delete a saved shot by UUID.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Stable UUID of the shot to delete.",
+          "type": "string",
+          "format": "uuid"
+        },
+        "type": {
+          "type": "string",
+          "const": "delete_shot"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    {
+      "description": "Reorder all saved shots to match `ids` (must contain the exact set of existing shot UUIDs).",
+      "type": "object",
+      "properties": {
+        "ids": {
+          "description": "Complete ordered list of unique shot UUIDs.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "uniqueItems": true
+        },
+        "type": {
+          "type": "string",
+          "const": "reorder_shots"
+        }
+      },
+      "required": [
+        "type",
+        "ids"
+      ]
+    },
+    {
+      "description": "Set or clear the shot automatically recalled after waking from hibernate.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Shot UUID to recall after wake, or explicit `null` to clear.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
+        },
+        "type": {
+          "type": "string",
+          "const": "set_boot_shot"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    {
+      "description": "Save the camera's current pose into a hardware preset slot (`0..=2`) and promote it to Boot Initial State.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Preset label stored on the camera.",
+          "type": "string",
+          "minLength": 1
+        },
+        "slot": {
+          "description": "Camera hardware preset slot (`0..=2`).",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 2,
+          "minimum": 0
+        },
+        "type": {
+          "type": "string",
+          "const": "set_boot_home"
+        }
+      },
+      "required": [
+        "type",
+        "slot",
+        "name"
+      ]
+    },
+    {
+      "description": "Send a continuous normalized pan/tilt joystick vector (`-1.0..=1.0`).\n\nClients holding a stick off-center must resend updates faster than the server's\ndeadman timeout (default 600 ms); otherwise the server stops the gimbal automatically.\nSending `(0.0, 0.0)` stops continuous motion. Roll trim uses `set_roll` / `nudge`.",
+      "type": "object",
+      "properties": {
+        "axis_lock": {
+          "description": "Optional per-update single-axis lock override; omits to use the active lock.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AxisLock"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pan": {
+          "description": "Horizontal pan input (`-1.0` = full left, `+1.0` = full right).",
+          "type": "number",
+          "format": "double",
+          "maximum": 1.0,
+          "minimum": -1.0
+        },
+        "tilt": {
+          "description": "Vertical tilt input (`-1.0` = full down, `+1.0` = full up).",
+          "type": "number",
+          "format": "double",
+          "maximum": 1.0,
+          "minimum": -1.0
+        },
+        "type": {
+          "type": "string",
+          "const": "jog"
+        }
+      },
+      "required": [
+        "type",
+        "pan",
+        "tilt"
+      ]
+    },
+    {
+      "description": "Set the active default single-axis lock mode (`free`, `pan_only`, `tilt_only`).",
+      "type": "object",
+      "properties": {
+        "axis_lock": {
+          "description": "New single-axis lock mode.",
+          "$ref": "#/$defs/AxisLock"
+        },
+        "type": {
+          "type": "string",
+          "const": "set_axis_lock"
+        }
+      },
+      "required": [
+        "type",
+        "axis_lock"
+      ]
+    },
+    {
+      "description": "Execute a deterministic single-axis step (ideal for Stream Deck keys and fine UI buttons).",
+      "type": "object",
+      "properties": {
+        "axis": {
+          "description": "Axis to nudge (`pan`, `tilt`, `roll`, or `zoom`).",
+          "$ref": "#/$defs/NudgeAxis"
+        },
+        "delta": {
+          "description": "Relative step amount (degrees for pan/tilt/roll; zoom ratio delta for zoom).",
+          "type": "number",
+          "format": "double"
+        },
+        "speed": {
+          "description": "Optional speed (`1..=24` for VISCA pan/tilt; `0..=10` for HTTP zoom; omitted for roll).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 24,
+          "minimum": 0
+        },
+        "type": {
+          "type": "string",
+          "const": "nudge"
+        }
+      },
+      "required": [
+        "type",
+        "axis",
+        "delta"
+      ]
+    },
+    {
+      "description": "Immediately stop any active continuous gimbal motion (guaranteed stop with retries).",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "stop"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Set zoom ratio (`1.0..=12.0`).\n\nWhen `speed` is omitted, uses VISCA direct zoom with verification; when `speed` (`0..=10`)\nis provided, uses smooth HTTP zoom at that speed.",
+      "type": "object",
+      "properties": {
+        "ratio": {
+          "description": "Target zoom ratio (`1.0..=12.0`).",
+          "type": "number",
+          "format": "double",
+          "maximum": 12.0,
+          "minimum": 1.0
+        },
+        "speed": {
+          "description": "Optional smooth HTTP zoom speed (`0..=10`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 10,
+          "minimum": 0
+        },
+        "type": {
+          "type": "string",
+          "const": "set_zoom"
+        }
+      },
+      "required": [
+        "type",
+        "ratio"
+      ]
+    },
+    {
+      "description": "Set global roll trim angle (`-10.0..=10.0`, rounded to `0.1°` and readback-verified).",
+      "type": "object",
+      "properties": {
+        "angle": {
+          "description": "Target global roll trim angle in degrees (`-10.0..=10.0`).",
+          "type": "number",
+          "format": "double",
+          "maximum": 10.0,
+          "minimum": -10.0
+        },
+        "type": {
+          "type": "string",
+          "const": "set_roll"
+        }
+      },
+      "required": [
+        "type",
+        "angle"
+      ]
+    },
+    {
+      "description": "Update one or more camera image control groups (exposure, white balance, focus).\n\nEach supplied group replaces that full group on the camera; omitted groups are left unchanged.",
+      "type": "object",
+      "properties": {
+        "exposure": {
+          "description": "Optional complete exposure settings object to apply.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExposureSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "focus": {
+          "description": "Optional complete focus settings object to apply.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FocusSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "type": {
+          "type": "string",
+          "const": "set_image"
+        },
+        "white_balance": {
+          "description": "Optional complete white balance settings object to apply.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WhiteBalanceSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Put the camera into Ethernet soft-hibernate (`POST /camera/sdk/poweroff`).\n\nOnly invoke when explicitly requested by the user.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "sleep"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "description": "Wake the camera from Ethernet soft-hibernate (`POST /camera/sdk/poweron`).\n\nOnly invoke when explicitly requested by the user.",
+      "type": "object",
+      "properties": {
+        "recall_boot_shot": {
+          "description": "Automatically recall the configured `boot_shot_id` after waking (default `false`).",
+          "type": "boolean",
+          "default": false
+        },
+        "type": {
+          "type": "string",
+          "const": "wake"
+        },
+        "wait_for_unstow": {
+          "description": "Wait for the gimbal's physical un-stow slew to settle after `READY` (default `true`).",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "required": [
+        "type"
+      ]
+    }
+  ],
+  "required": [
+    "v"
+  ],
+  "$defs": {
+    "AxisLock": {
+      "description": "Single-axis lock mode for continuous joystick and gamepad input.",
+      "oneOf": [
+        {
+          "description": "Both pan and tilt respond simultaneously.",
+          "type": "string",
+          "const": "free"
+        },
+        {
+          "description": "Only pan responds; tilt input is ignored.",
+          "type": "string",
+          "const": "pan_only"
+        },
+        {
+          "description": "Only tilt responds; pan input is ignored.",
+          "type": "string",
+          "const": "tilt_only"
+        }
+      ]
+    },
+    "ExposureSettings": {
+      "description": "Exposure settings mirroring Tail 2 `/camera/sdk/image` (`exposure` object).\n\nSent as a complete group in `set_image` so partial updates do not silently reset `mode` or `compensate`.",
+      "type": "object",
+      "properties": {
+        "auto": {
+          "description": "Whether auto-exposure is enabled.",
+          "type": "boolean"
+        },
+        "compensate": {
+          "description": "Exposure compensation EV.",
+          "type": "number",
+          "format": "double"
+        },
+        "iso": {
+          "description": "Manual ISO value.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "iso_max": {
+          "description": "Auto-exposure ISO ceiling.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "iso_min": {
+          "description": "Auto-exposure ISO floor.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "mode": {
+          "description": "Exposure mode index.",
+          "type": "integer",
+          "format": "int32"
+        },
+        "shutter_max": {
+          "description": "Auto-exposure slowest shutter index.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "shutter_value": {
+          "description": "Manual shutter index.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "auto",
+        "mode",
+        "compensate"
+      ]
+    },
+    "FocusSettings": {
+      "description": "Focus settings mirroring Tail 2 `/camera/sdk/image` (`focus` object).\n\nSent as a complete group in `set_image` so partial updates do not silently zero `focus_position`.",
+      "type": "object",
+      "properties": {
+        "auto_focus_mode": {
+          "description": "Auto-focus region mode (e.g. `\"global\"`, `\"face\"`).",
+          "type": "string"
+        },
+        "focus_mode": {
+          "description": "Focus mode string (e.g. `\"afs\"`, `\"afc\"`, `\"mf\"`).",
+          "type": "string",
+          "minLength": 1
+        },
+        "focus_position": {
+          "description": "Manual focus position (`1..=100` in manual `\"mf\"` mode; `0..=100` otherwise).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 100,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "focus_mode",
+        "auto_focus_mode",
+        "focus_position"
+      ]
+    },
+    "NudgeAxis": {
+      "description": "Target axis for a deterministic single-axis nudge command.",
+      "oneOf": [
+        {
+          "description": "Pan angle step in degrees (VISCA absolute move; orthogonal tilt stays locked).",
+          "type": "string",
+          "const": "pan"
+        },
+        {
+          "description": "Tilt angle step in degrees (VISCA absolute move; orthogonal pan stays locked).",
+          "type": "string",
+          "const": "tilt"
+        },
+        {
+          "description": "Global roll trim step in degrees (`roll_bias`, readback-verified).",
+          "type": "string",
+          "const": "roll"
+        },
+        {
+          "description": "Zoom ratio step (`1.0..=12.0`).",
+          "type": "string",
+          "const": "zoom"
+        }
+      ]
+    },
+    "ProtocolVersion": {
+      "description": "Local WebSocket protocol version (must be 1).",
+      "type": "integer",
+      "const": 1
+    },
+    "WhiteBalanceSettings": {
+      "description": "White balance settings mirroring Tail 2 `/camera/sdk/image` (`balance` object).",
+      "type": "object",
+      "properties": {
+        "color": {
+          "description": "Color temperature in Kelvin (`2000..=10000` in manual mode).",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 10000,
+          "minimum": 0
+        },
+        "mode": {
+          "description": "White balance mode (`0` = auto, manual kelvin mode otherwise).",
+          "type": "integer",
+          "format": "int32"
+        }
+      },
+      "required": [
+        "mode",
+        "color"
+      ]
+    }
+  }
+}
