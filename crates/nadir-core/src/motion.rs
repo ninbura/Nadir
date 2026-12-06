@@ -830,14 +830,26 @@ impl CameraController {
         self.http.set_preset_as_initial_state(slot, name).await
     }
 
+    /// Switch motorized barrel orientation between landscape (`false`) and portrait (`true`).
+    pub async fn set_portrait(&self, portrait: bool) -> Result<()> {
+        let _guard = self.motion_lock.lock().await;
+        self.http.set_portrait(portrait).await
+    }
+
+    /// Set camera AI tracking workmode (e.g. `"none"` to disable tracking).
+    pub async fn set_ai_mode(&self, mode: &str) -> Result<()> {
+        let _guard = self.motion_lock.lock().await;
+        self.http.set_ai_mode(mode).await
+    }
+
     /// Put the camera into Ethernet soft-hibernate and confirm hibernation (`HTTP 405`).
     ///
-    /// Returns `Error::Timeout` if hibernation is not confirmed within 15 seconds.
+    /// Returns `Error::Timeout` if hibernation is not confirmed within 25 seconds.
     /// Only call when explicitly requested by the user.
     pub async fn sleep(&self) -> Result<()> {
         let _guard = self.motion_lock.lock().await;
         self.http.power_off().await?;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(25);
         while Instant::now() < deadline {
             sleep(Duration::from_secs(1)).await;
             if self.http.probe_power_state().await == PowerState::Hibernating {

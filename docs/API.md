@@ -19,6 +19,7 @@ cargo run -p nadir-protocol --example export_schema
 
 - **Default URL:** `ws://127.0.0.1:17942/ws`
 - **Loopback only:** `nadir-app` binds strictly to `127.0.0.1`. The API is never exposed on LAN or wildcard interfaces, and never proxies the camera's unauthenticated HTTP/VISCA endpoints outside the local machine.
+- **Origin validation:** Native clients (`nadir-streamdeck`, CLI tools, Python plugins) omit the HTTP `Origin` header and are accepted. When an `Origin` header is present (browser or embedded webview contexts such as a Stream Deck Property Inspector), only `null`, `file://`, and loopback origins (`127.0.0.1`, `localhost`, `[::1]`) are accepted; remote web origins are rejected with HTTP `403 Forbidden`.
 - **Port override:** Configure `api_port` in `config.toml` or set `NADIR_API_PORT`.
 - **Framing:** UTF-8 JSON text frames, one message per WebSocket text frame.
 

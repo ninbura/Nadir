@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nadir-core", "crates/nadir-protocol"]
+members = ["crates/nadir-core", "crates/nadir-protocol", "crates/nadir-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,7 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
 futures-util = "0.3"
+gpui-kit = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rosc = "0.11"
 schemars = { version = "1", features = ["uuid1"] }
@@ -25,6 +26,7 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.26"
 toml = "0.8"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [workspace.lints.rust]
