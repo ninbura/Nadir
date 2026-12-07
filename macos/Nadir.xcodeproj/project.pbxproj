@@ -1,0 +1,476 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AA0100010001000100000001 /* LauncherMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000001 /* LauncherMain.swift */; };
+		AA0100010001000100000002 /* NadirCameraExtension.systemextension in Embed System Extensions */ = {isa = PBXBuildFile; fileRef = BB0100010001000100000020 /* NadirCameraExtension.systemextension */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		AA0200010001000100000001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0200010001000100000001 /* main.swift */; };
+		AA0200010001000100000002 /* NadirCameraRoster.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0200010001000100000002 /* NadirCameraRoster.swift */; };
+		AA0200010001000100000003 /* NadirCameraProviderSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0200010001000100000003 /* NadirCameraProviderSource.swift */; };
+		AA0200010001000100000004 /* NadirCameraDeviceSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0200010001000100000004 /* NadirCameraDeviceSource.swift */; };
+		AA0200010001000100000005 /* NadirCameraStreams.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0200010001000100000005 /* NadirCameraStreams.swift */; };
+		AA0300010001000100000001 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0300010001000100000001 /* main.swift */; };
+		AA0300010001000100000002 /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0300010001000100000002 /* Protocol.swift */; };
+		AA0300010001000100000003 /* PixelPipeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0300010001000100000003 /* PixelPipeline.swift */; };
+		AA0300010001000100000004 /* CMIOSinkManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0300010001000100000004 /* CMIOSinkManager.swift */; };
+		AA0300010001000100000005 /* CaptureEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB0300010001000100000005 /* CaptureEngine.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		CC0100010001000100000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = FF0000010001000100000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = DD0200010001000100000001;
+			remoteInfo = NadirCameraExtension;
+		};
+		CC0100010001000100000002 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = FF0000010001000100000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = DD0300010001000100000001;
+			remoteInfo = "nadir-mac-capture";
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		EE0100010001000100000010 /* Embed System Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Library/SystemExtensions;
+			dstSubfolderSpec = 1;
+			files = (
+				AA0100010001000100000002 /* NadirCameraExtension.systemextension in Embed System Extensions */,
+			);
+			name = "Embed System Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		BB0000010001000100000001 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
+		BB0100010001000100000001 /* LauncherMain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LauncherMain.swift; sourceTree = "<group>"; };
+		BB0100010001000100000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BB0100010001000100000003 /* Nadir.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Nadir.entitlements; sourceTree = "<group>"; };
+		BB0100010001000100000004 /* NadirHelper.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NadirHelper.entitlements; sourceTree = "<group>"; };
+		BB0100010001000100000010 /* Nadir.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Nadir.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0100010001000100000020 /* NadirCameraExtension.systemextension */ = {isa = PBXFileReference; explicitFileType = "wrapper.system-extension"; includeInIndex = 0; path = "$(NADIR_EXTENSION_BUNDLE_ID).systemextension"; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0100010001000100000030 /* nadir-mac-capture */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "nadir-mac-capture"; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0200010001000100000001 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		BB0200010001000100000002 /* NadirCameraRoster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NadirCameraRoster.swift; sourceTree = "<group>"; };
+		BB0200010001000100000003 /* NadirCameraProviderSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NadirCameraProviderSource.swift; sourceTree = "<group>"; };
+		BB0200010001000100000004 /* NadirCameraDeviceSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NadirCameraDeviceSource.swift; sourceTree = "<group>"; };
+		BB0200010001000100000005 /* NadirCameraStreams.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NadirCameraStreams.swift; sourceTree = "<group>"; };
+		BB0200010001000100000006 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		BB0200010001000100000007 /* NadirCameraExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NadirCameraExtension.entitlements; sourceTree = "<group>"; };
+		BB0300010001000100000001 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		BB0300010001000100000002 /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
+		BB0300010001000100000003 /* PixelPipeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PixelPipeline.swift; sourceTree = "<group>"; };
+		BB0300010001000100000004 /* CMIOSinkManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CMIOSinkManager.swift; sourceTree = "<group>"; };
+		BB0300010001000100000005 /* CaptureEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureEngine.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		EE0100010001000100000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EE0200010001000100000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EE0300010001000100000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		110000010001000100000001 = {
+			isa = PBXGroup;
+			children = (
+				110000010001000100000002 /* Config */,
+				110000010001000100000003 /* NadirApp */,
+				110000010001000100000004 /* NadirCameraExtension */,
+				110000010001000100000005 /* NadirMacCapture */,
+				110000010001000100000006 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		110000010001000100000002 /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000010001000100000001 /* Base.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		110000010001000100000003 /* NadirApp */ = {
+			isa = PBXGroup;
+			children = (
+				BB0100010001000100000001 /* LauncherMain.swift */,
+				BB0100010001000100000002 /* Info.plist */,
+				BB0100010001000100000003 /* Nadir.entitlements */,
+				BB0100010001000100000004 /* NadirHelper.entitlements */,
+			);
+			path = NadirApp;
+			sourceTree = "<group>";
+		};
+		110000010001000100000004 /* NadirCameraExtension */ = {
+			isa = PBXGroup;
+			children = (
+				BB0200010001000100000001 /* main.swift */,
+				BB0200010001000100000002 /* NadirCameraRoster.swift */,
+				BB0200010001000100000003 /* NadirCameraProviderSource.swift */,
+				BB0200010001000100000004 /* NadirCameraDeviceSource.swift */,
+				BB0200010001000100000005 /* NadirCameraStreams.swift */,
+				BB0200010001000100000006 /* Info.plist */,
+				BB0200010001000100000007 /* NadirCameraExtension.entitlements */,
+			);
+			path = NadirCameraExtension;
+			sourceTree = "<group>";
+		};
+		110000010001000100000005 /* NadirMacCapture */ = {
+			isa = PBXGroup;
+			children = (
+				BB0300010001000100000001 /* main.swift */,
+				BB0300010001000100000002 /* Protocol.swift */,
+				BB0300010001000100000003 /* PixelPipeline.swift */,
+				BB0300010001000100000004 /* CMIOSinkManager.swift */,
+				BB0300010001000100000005 /* CaptureEngine.swift */,
+			);
+			path = NadirMacCapture;
+			sourceTree = "<group>";
+		};
+		110000010001000100000006 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BB0100010001000100000010 /* Nadir.app */,
+				BB0100010001000100000020 /* NadirCameraExtension.systemextension */,
+				BB0100010001000100000030 /* nadir-mac-capture */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		DD0100010001000100000001 /* Nadir */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 220100010001000100000001 /* Build configuration list for PBXNativeTarget "Nadir" */;
+			buildPhases = (
+				EE0100010001000100000001 /* Sources */,
+				EE0100010001000100000002 /* Frameworks */,
+				EE0100010001000100000010 /* Embed System Extensions */,
+				EE0100010001000100000020 /* Embed Rust Binary and Swift Helper */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				CC0100010001000100000011 /* PBXTargetDependency */,
+				CC0100010001000100000012 /* PBXTargetDependency */,
+			);
+			name = Nadir;
+			productName = Nadir;
+			productReference = BB0100010001000100000010 /* Nadir.app */;
+			productType = "com.apple.product-type.application";
+		};
+		DD0200010001000100000001 /* NadirCameraExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 220200010001000100000001 /* Build configuration list for PBXNativeTarget "NadirCameraExtension" */;
+			buildPhases = (
+				EE0200010001000100000001 /* Sources */,
+				EE0200010001000100000002 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NadirCameraExtension;
+			productName = "$(NADIR_EXTENSION_BUNDLE_ID)";
+			productReference = BB0100010001000100000020 /* NadirCameraExtension.systemextension */;
+			productType = "com.apple.product-type.system-extension";
+		};
+		DD0300010001000100000001 /* nadir-mac-capture */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 220300010001000100000001 /* Build configuration list for PBXNativeTarget "nadir-mac-capture" */;
+			buildPhases = (
+				EE0300010001000100000001 /* Sources */,
+				EE0300010001000100000002 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "nadir-mac-capture";
+			productName = "nadir-mac-capture";
+			productReference = BB0100010001000100000030 /* nadir-mac-capture */;
+			productType = "com.apple.product-type.tool";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		FF0000010001000100000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = 220000010001000100000001 /* Build configuration list for PBXProject "Nadir" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+			);
+			mainGroup = 110000010001000100000001;
+			productRefGroup = 110000010001000100000006 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				DD0100010001000100000001 /* Nadir */,
+				DD0200010001000100000001 /* NadirCameraExtension */,
+				DD0300010001000100000001 /* nadir-mac-capture */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		EE0100010001000100000020 /* Embed Rust Binary and Swift Helper */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Embed Rust Binary and Swift Helper";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/zsh;
+			shellScript = "set -euo pipefail\nRUST_BIN=\"${NADIR_RUST_BIN:-${SRCROOT}/../target/release/nadir}\"\nif [[ ! -x \"$RUST_BIN\" ]]; then\n  echo \"error: Rust binary not found at $RUST_BIN — run cargo build --release -p nadir-app or use macos/package.sh\" >&2\n  exit 1\nfi\nMACOS_BIN_DIR=\"${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/MacOS\"\nRUST_DST=\"${MACOS_BIN_DIR}/nadir-bin\"\ncp -f \"$RUST_BIN\" \"$RUST_DST\"\nchmod +x \"$RUST_DST\"\n\nHELPER_SRC=\"${BUILT_PRODUCTS_DIR}/nadir-mac-capture\"\nHELPER_DST=\"${MACOS_BIN_DIR}/nadir-mac-capture\"\ncp -f \"$HELPER_SRC\" \"$HELPER_DST\"\nchmod +x \"$HELPER_DST\"\n\nif [[ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" && \"${EXPANDED_CODE_SIGN_IDENTITY}\" != \"-\" ]]; then\n  TS_FLAG=\"--timestamp=none\"\n  if [[ \"${NADIR_RELEASE_SIGN:-0}\" == \"1\" || \"${CODE_SIGN_IDENTITY:-}\" == Developer\\ ID* ]]; then\n    TS_FLAG=\"--timestamp\"\n  fi\n  /usr/bin/codesign --force --options runtime \"$TS_FLAG\" \\\n    --entitlements \"${SRCROOT}/NadirApp/NadirHelper.entitlements\" \\\n    --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" \\\n    \"$RUST_DST\"\n  /usr/bin/codesign --force --options runtime \"$TS_FLAG\" \\\n    --entitlements \"${SRCROOT}/NadirApp/NadirHelper.entitlements\" \\\n    --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" \\\n    \"$HELPER_DST\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		EE0100010001000100000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0100010001000100000001 /* LauncherMain.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EE0200010001000100000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0200010001000100000001 /* main.swift in Sources */,
+				AA0200010001000100000002 /* NadirCameraRoster.swift in Sources */,
+				AA0200010001000100000003 /* NadirCameraProviderSource.swift in Sources */,
+				AA0200010001000100000004 /* NadirCameraDeviceSource.swift in Sources */,
+				AA0200010001000100000005 /* NadirCameraStreams.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EE0300010001000100000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0300010001000100000001 /* main.swift in Sources */,
+				AA0300010001000100000002 /* Protocol.swift in Sources */,
+				AA0300010001000100000003 /* PixelPipeline.swift in Sources */,
+				AA0300010001000100000004 /* CMIOSinkManager.swift in Sources */,
+				AA0300010001000100000005 /* CaptureEngine.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		CC0100010001000100000011 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = DD0200010001000100000001 /* NadirCameraExtension */;
+			targetProxy = CC0100010001000100000001 /* PBXContainerItemProxy */;
+		};
+		CC0100010001000100000012 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = DD0300010001000100000001 /* nadir-mac-capture */;
+			targetProxy = CC0100010001000100000002 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		330000010001000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = BB0000010001000100000001 /* Base.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		330000010001000100000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = BB0000010001000100000001 /* Base.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = macosx;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		330100010001000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = NadirApp/Nadir.entitlements;
+				CURRENT_PROJECT_VERSION = "$(NADIR_EXTENSION_BUILD_NUMBER)";
+				INFOPLIST_FILE = NadirApp/Info.plist;
+				OTHER_LDFLAGS = "-framework SystemExtensions";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NADIR_APP_BUNDLE_ID)";
+				PRODUCT_NAME = Nadir;
+				PROVISIONING_PROFILE_SPECIFIER = "$(NADIR_APP_PROFILE)";
+				SKIP_INSTALL = NO;
+			};
+			name = Debug;
+		};
+		330100010001000100000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = NadirApp/Nadir.entitlements;
+				CURRENT_PROJECT_VERSION = "$(NADIR_EXTENSION_BUILD_NUMBER)";
+				INFOPLIST_FILE = NadirApp/Info.plist;
+				OTHER_LDFLAGS = "-framework SystemExtensions";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NADIR_APP_BUNDLE_ID)";
+				PRODUCT_NAME = Nadir;
+				PROVISIONING_PROFILE_SPECIFIER = "$(NADIR_APP_PROFILE)";
+				SKIP_INSTALL = NO;
+			};
+			name = Release;
+		};
+		330200010001000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = NadirCameraExtension/NadirCameraExtension.entitlements;
+				CURRENT_PROJECT_VERSION = "$(NADIR_EXTENSION_BUILD_NUMBER)";
+				INFOPLIST_FILE = NadirCameraExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
+				OTHER_LDFLAGS = "-framework CoreMediaIO -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreText -framework IOKit";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NADIR_EXTENSION_BUNDLE_ID)";
+				PRODUCT_NAME = "$(NADIR_EXTENSION_BUNDLE_ID)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(NADIR_EXT_PROFILE)";
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = systemextension;
+			};
+			name = Debug;
+		};
+		330200010001000100000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = NadirCameraExtension/NadirCameraExtension.entitlements;
+				CURRENT_PROJECT_VERSION = "$(NADIR_EXTENSION_BUILD_NUMBER)";
+				INFOPLIST_FILE = NadirCameraExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks";
+				OTHER_LDFLAGS = "-framework CoreMediaIO -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreText -framework IOKit";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(NADIR_EXTENSION_BUNDLE_ID)";
+				PRODUCT_NAME = "$(NADIR_EXTENSION_BUNDLE_ID)";
+				PROVISIONING_PROFILE_SPECIFIER = "$(NADIR_EXT_PROFILE)";
+				SKIP_INSTALL = YES;
+				WRAPPER_EXTENSION = systemextension;
+			};
+			name = Release;
+		};
+		330300010001000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				OTHER_LDFLAGS = "-framework AVFoundation -framework CoreMedia -framework CoreMediaIO -framework CoreVideo -framework VideoToolbox";
+				PRODUCT_NAME = "nadir-mac-capture";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		330300010001000100000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				OTHER_LDFLAGS = "-framework AVFoundation -framework CoreMedia -framework CoreMediaIO -framework CoreVideo -framework VideoToolbox";
+				PRODUCT_NAME = "nadir-mac-capture";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		220000010001000100000001 /* Build configuration list for PBXProject "Nadir" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				330000010001000100000001 /* Debug */,
+				330000010001000100000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		220100010001000100000001 /* Build configuration list for PBXNativeTarget "Nadir" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				330100010001000100000001 /* Debug */,
+				330100010001000100000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		220200010001000100000001 /* Build configuration list for PBXNativeTarget "NadirCameraExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				330200010001000100000001 /* Debug */,
+				330200010001000100000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		220300010001000100000001 /* Build configuration list for PBXNativeTarget "nadir-mac-capture" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				330300010001000100000001 /* Debug */,
+				330300010001000100000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = FF0000010001000100000001 /* Project object */;
+}

@@ -1,0 +1,15 @@
+// Public default macOS build settings for Nadir.
+// Never commit Apple Developer Team IDs, signing identities, or provisioning profiles here.
+// Put local machine overrides in gitignored `macos/Config/Local.xcconfig` or pass via `macos/package.sh`.
+
+NADIR_APP_BUNDLE_ID = com.ninbura.nadir
+NADIR_EXTENSION_BUNDLE_ID = $(NADIR_APP_BUNDLE_ID).camera-extension
+NADIR_APP_PROFILE =
+NADIR_EXT_PROFILE =
+NADIR_RELEASE_SIGN = 0
+MARKETING_VERSION = 0.1.0
+NADIR_EXTENSION_BUILD_NUMBER = 1
+MACOSX_DEPLOYMENT_TARGET = 14.0
+SWIFT_VERSION = 6.0
+
+#include? "Local.xcconfig"
