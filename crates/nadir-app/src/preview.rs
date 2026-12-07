@@ -169,11 +169,17 @@ impl Drop for PreviewRuntime {
     }
 }
 
-/// Prefer an OBSBOT / Tail 2 device when auto-selecting among available UVC devices.
+/// Prefer a physical OBSBOT / Tail 2 device when auto-selecting among available UVC devices.
 pub fn pick_preferred_device(devices: &[String]) -> Option<String> {
     if let Some(d) = devices.iter().find(|n| {
         let lower = n.to_ascii_lowercase();
-        lower.contains("tail 2") || lower.contains("tail2")
+        (lower.contains("tail 2") || lower.contains("tail2")) && !lower.contains("virtual")
+    }) {
+        return Some(d.clone());
+    }
+    if let Some(d) = devices.iter().find(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower.contains("obsbot") && !lower.contains("virtual")
     }) {
         return Some(d.clone());
     }
@@ -365,11 +371,35 @@ fn refresh_device_list(shared: &Arc<Mutex<SharedPreviewState>>) -> Vec<String> {
     devices
 }
 
+fn format_capture_error(
+    context: &str,
+    err: impl std::fmt::Display,
+    last_ccap_error: &Arc<Mutex<Option<String>>>,
+) -> String {
+    let detail = last_ccap_error
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+    if detail.to_ascii_lowercase().contains("not authorized") {
+        return "Camera access not authorized — grant Camera permission in System Settings > Privacy & Security > Camera (or launch Nadir.app)".to_owned();
+    }
+    if !detail.is_empty() {
+        format!("{context}: {detail} ({err})")
+    } else {
+        format!("{context}: {err}")
+    }
+}
+
 fn open_provider(
     requested_device: Option<String>,
     target_resolution: Option<(u32, u32)>,
     shared: &Arc<Mutex<SharedPreviewState>>,
+    last_ccap_error: &Arc<Mutex<Option<String>>>,
 ) -> Result<Provider, String> {
+    if let Ok(mut guard) = last_ccap_error.lock() {
+        *guard = None;
+    }
     let devices = refresh_device_list(shared);
     let chosen = requested_device
         .filter(|d| !d.trim().is_empty())
@@ -389,7 +419,16 @@ fn open_provider(
     }
     provider
         .open_device(Some(&device_name), false)
-        .map_err(|e| format!("failed to open camera {device_name:?}: {e}"))?;
+        .map_err(|e| {
+            format_capture_error(
+                &format!("failed to open camera {device_name:?}"),
+                e,
+                last_ccap_error,
+            )
+        })?;
+    // `ccap-rs` recreates the underlying provider handle inside `open_device(Some(_), _)`,
+    // so reapply BGRA32 output format afterwards (keeps Windows/Linux consistent with macOS).
+    let _ = provider.set_pixel_format(PixelFormat::Bgra32);
 
     let supported_resolutions: Vec<(u32, u32)> = provider
         .device_info()
@@ -401,9 +440,13 @@ fn open_provider(
         })
         .unwrap_or_default();
 
-    provider
-        .start()
-        .map_err(|e| format!("failed to start capture on {device_name:?}: {e}"))?;
+    provider.start().map_err(|e| {
+        format_capture_error(
+            &format!("failed to start capture on {device_name:?}"),
+            e,
+            last_ccap_error,
+        )
+    })?;
 
     if let Ok(mut state) = shared.lock() {
         state.snapshot.running = true;
@@ -417,6 +460,20 @@ fn open_provider(
 }
 
 fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPreviewState>>) {
+    let last_ccap_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let err_slot = Arc::clone(&last_ccap_error);
+    Provider::set_global_error_callback(move |_code, msg| {
+        if let Ok(mut guard) = err_slot.lock() {
+            // Preserve an authorization failure instead of letting follow-up errors overwrite it.
+            let already_auth = guard
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("not authorized"));
+            if !already_auth {
+                *guard = Some(msg.to_owned());
+            }
+        }
+    });
+
     let mut provider: Option<Provider> = None;
     let mut target_res: Option<(u32, u32)> = Some((1280, 720));
     let mut fps_window_start = Instant::now();
@@ -459,7 +516,7 @@ fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPr
                     fps_window_start = Instant::now();
                     fps_frames = 0;
                     measured_fps = 0.0;
-                    match open_provider(device, target_resolution, &shared) {
+                    match open_provider(device, target_resolution, &shared, &last_ccap_error) {
                         Ok(p) => provider = Some(p),
                         Err(err) => {
                             tracing::warn!("preview start failed: {err}");
@@ -531,6 +588,7 @@ fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPr
             }
         }
     }
+    Provider::clear_error_callback();
 }
 
 #[cfg(test)]
