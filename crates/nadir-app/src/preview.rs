@@ -1,10 +1,12 @@
-//! Cooperative hardware-accelerated UVC live camera preview worker for `nadir-app`.
+//! Cooperative hardware-accelerated UVC live camera preview and virtual-camera worker for `nadir-app`.
 //!
-//! Uses `ccap-rs` (AVFoundation + Apple Accelerate/CoreVideo on macOS, DirectShow on Windows,
-//! V4L2 on Linux) on a dedicated background OS thread so capture never blocks GPUI or Tokio.
-//! On macOS, `ccap-rs` degrades gracefully when another app (such as OBS) holds the exclusive
-//! AVFoundation device configuration lock, and this worker downscales to the user's selected
-//! preview render resolution when the underlying hardware feed is locked higher.
+//! On macOS, delegates to the bundled native Swift helper (`nadir-mac-capture`) for exact
+//! AVFoundation `activeFormat` selection (up to 4K), locked constant FPS (`min == max`),
+//! cooperative/strict lock ownership, VideoToolbox hardware scaling, and multi-virtual-camera
+//! `CMIOExtension` output — keeping Rust 100% free of `unsafe`.
+//!
+//! On Windows and Linux (and on macOS if the Swift helper binary has not been built yet), falls
+//! back cleanly to `ccap-rs`.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -13,6 +15,10 @@ use std::time::{Duration, Instant};
 use ccap::{PixelFormat, Provider};
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
+use nadir_core::VirtualCameraConfig;
+
+#[cfg(target_os = "macos")]
+use crate::mac_capture::{MacCaptureHelper, locate_helper_binary};
 
 /// Standard selectable preview render resolutions (width × height).
 pub const STANDARD_PREVIEW_RESOLUTIONS: [(u32, u32); 5] = [
@@ -23,63 +29,184 @@ pub const STANDARD_PREVIEW_RESOLUTIONS: [(u32, u32); 5] = [
     (3840, 2160),
 ];
 
-/// Snapshot of live preview status and the latest decoded frame.
+/// Standard selectable hardware capture target resolutions (width × height).
+pub const STANDARD_CAPTURE_RESOLUTIONS: [(u32, u32); 4] =
+    [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+
+/// Standard selectable hardware locked frame rates (fps).
+pub const STANDARD_CAPTURE_FPS: [u32; 4] = [24, 30, 60, 120];
+
+/// Standard selectable per-virtual-camera output resolutions (width × height).
+pub const STANDARD_VCAM_RESOLUTIONS: [(u32, u32); 4] =
+    [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+
+/// Resolution + frame-rate capability entry advertised by a UVC capture device.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureModeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub min_fps: f32,
+    pub max_fps: f32,
+}
+
+/// Effective AVFoundation device-configuration lock state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CaptureLockState {
+    #[default]
+    Idle,
+    /// Nadir configured format/FPS, started the session, and released the lock.
+    Cooperative,
+    /// Nadir retains exclusive AVFoundation configuration ownership while capturing.
+    Locked,
+    /// Another application (e.g. OBS) holds the lock; Nadir is reading the active feed.
+    ExternalLock,
+}
+
+impl CaptureLockState {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Cooperative => "Cooperative",
+            Self::Locked => "Locked",
+            Self::ExternalLock => "External Lock",
+        }
+    }
+}
+
+/// Lifecycle state of Nadir's macOS `CMIOExtension`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExtensionState {
+    #[default]
+    Unknown,
+    NotInstalled,
+    Installing,
+    NeedsApproval,
+    Active,
+    Error,
+}
+
+/// Snapshot of Nadir's macOS `CMIOExtension` status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtensionStatus {
+    pub state: ExtensionState,
+    pub message: Option<String>,
+    pub registered_device_count: usize,
+}
+
+/// Full parameters used to start or reconfigure capture + preview + virtual cameras.
+#[derive(Debug, Clone)]
+pub struct CaptureStartParams {
+    pub device: Option<String>,
+    pub capture_resolution: Option<(u32, u32)>,
+    pub capture_fps: Option<u32>,
+    pub lock_config: bool,
+    pub preview_enabled: bool,
+    pub preview_resolution: Option<(u32, u32)>,
+    pub virtual_cameras: Vec<VirtualCameraConfig>,
+}
+
+/// Snapshot of live capture, preview, and virtual camera status.
 #[derive(Clone)]
 pub struct PreviewSnapshot {
     /// Whether live capture is currently running.
     pub running: bool,
+    /// `true` when backed by macOS native `nadir-mac-capture` (AVFoundation + CMIOExtension).
+    pub using_native_mac_helper: bool,
     /// Discovered local UVC / video capture device names.
     pub devices: Vec<String>,
     /// Currently selected device name, if any.
     pub selected_device: Option<String>,
-    /// Resolutions advertised by the opened device (empty before first open).
+    /// Resolutions advertised by the selected/opened device.
     pub supported_resolutions: Vec<(u32, u32)>,
-    /// User-selected target render resolution (`None` = Native / Auto).
+    /// Detailed resolution + FPS capabilities reported by the native macOS helper.
+    pub supported_modes: Vec<CaptureModeInfo>,
+    /// Requested hardware capture resolution (`None` = Auto / highest).
+    pub capture_resolution: Option<(u32, u32)>,
+    /// Requested locked hardware frame rate (`None` = Auto).
+    pub target_fps: Option<u32>,
+    /// Whether the user requested strict AVFoundation lock retention (`false` = Cooperative).
+    pub lock_capture_config: bool,
+    /// Effective AVFoundation lock state reported by the capture engine.
+    pub lock_state: CaptureLockState,
+    /// Whether an external app modified format/FPS while in cooperative mode.
+    pub external_format_change: bool,
+    /// User-selected GPUI preview render resolution (`None` = Native / match capture).
     pub target_resolution: Option<(u32, u32)>,
     /// Actual resolution delivered by the capture device.
     pub source_resolution: Option<(u32, u32)>,
+    /// Actual native pixel format FourCC (e.g. `"420v"`), when known.
+    pub source_pixel_format: Option<String>,
+    /// Device's configured target frame rate from AVFoundation, when known.
+    pub configured_fps: Option<f32>,
     /// Actual resolution rendered to GPUI after optional preview downscaling.
     pub render_resolution: Option<(u32, u32)>,
-    /// Measured preview frame rate.
+    /// Measured capture/preview frame rate.
     pub fps: f32,
-    /// Monotonic frame counter incremented on every delivered frame.
+    /// Monotonic frame counter incremented on every delivered preview frame.
     pub frame_seq: u64,
+    /// Monotonic metadata counter incremented on device/status/extension updates.
+    pub meta_seq: u64,
     /// Latest BGRA [`RenderImage`] ready for `gpui::img(...)`.
     pub latest_frame: Option<Arc<RenderImage>>,
+    /// Non-fatal capture warning (e.g. external lock fallback).
+    pub warning: Option<String>,
     /// Last capture/open error, if any.
     pub error: Option<String>,
+    /// Current macOS `CMIOExtension` installation / activation status.
+    pub extension_status: ExtensionStatus,
+    /// Uppercased UUID strings of virtual cameras actively receiving frames.
+    pub active_virtual_cameras: Vec<String>,
 }
 
 impl Default for PreviewSnapshot {
     fn default() -> Self {
         Self {
             running: false,
+            using_native_mac_helper: false,
             devices: Vec::new(),
             selected_device: None,
             supported_resolutions: Vec::new(),
+            supported_modes: Vec::new(),
+            capture_resolution: None,
+            target_fps: Some(60),
+            lock_capture_config: false,
+            lock_state: CaptureLockState::Idle,
+            external_format_change: false,
             target_resolution: Some((1280, 720)),
             source_resolution: None,
+            source_pixel_format: None,
+            configured_fps: None,
             render_resolution: None,
             fps: 0.0,
             frame_seq: 0,
+            meta_seq: 0,
             latest_frame: None,
+            warning: None,
             error: None,
+            extension_status: ExtensionStatus::default(),
+            active_virtual_cameras: Vec::new(),
         }
     }
 }
 
 enum PreviewCmd {
     RefreshDevices,
-    Start {
-        device: Option<String>,
-        target_resolution: Option<(u32, u32)>,
+    Start(CaptureStartParams),
+    UpdateOutputs {
+        preview_enabled: bool,
+        preview_resolution: Option<(u32, u32)>,
+        virtual_cameras: Vec<VirtualCameraConfig>,
     },
+    SyncVirtualCameras(Vec<VirtualCameraConfig>),
+    SetLockConfig(bool),
+    RefreshExtensionStatus,
+    InstallExtension,
     Stop,
     Shutdown,
 }
 
-struct SharedPreviewState {
-    snapshot: PreviewSnapshot,
+pub(crate) struct SharedPreviewState {
+    pub(crate) snapshot: PreviewSnapshot,
 }
 
 /// Cloneable handle used by both the main window and the popped-out preview window.
@@ -103,12 +230,43 @@ impl PreviewHandle {
         let _ = self.tx.send(PreviewCmd::RefreshDevices);
     }
 
-    /// Start (or restart with new device/resolution) live UVC camera preview.
-    pub fn start(&self, device: Option<String>, target_resolution: Option<(u32, u32)>) {
-        let _ = self.tx.send(PreviewCmd::Start {
-            device,
-            target_resolution,
+    /// Start (or reconfigure) live UVC capture, preview streaming, and virtual camera outputs.
+    pub fn start_capture(&self, params: CaptureStartParams) {
+        let _ = self.tx.send(PreviewCmd::Start(params));
+    }
+
+    /// Hot-update preview visibility/scale and virtual camera targets without restarting capture.
+    pub fn update_outputs(
+        &self,
+        preview_enabled: bool,
+        preview_resolution: Option<(u32, u32)>,
+        virtual_cameras: Vec<VirtualCameraConfig>,
+    ) {
+        let _ = self.tx.send(PreviewCmd::UpdateOutputs {
+            preview_enabled,
+            preview_resolution,
+            virtual_cameras,
         });
+    }
+
+    /// Push the dynamic virtual camera roster (add/rename/remove) to the macOS `CMIOExtension`.
+    pub fn sync_virtual_cameras(&self, roster: Vec<VirtualCameraConfig>) {
+        let _ = self.tx.send(PreviewCmd::SyncVirtualCameras(roster));
+    }
+
+    /// Live-toggle exclusive AVFoundation lock retention (`false` = Cooperative, `true` = Locked).
+    pub fn set_lock_config(&self, lock_config: bool) {
+        let _ = self.tx.send(PreviewCmd::SetLockConfig(lock_config));
+    }
+
+    /// Query current macOS `CMIOExtension` activation status.
+    pub fn refresh_extension_status(&self) {
+        let _ = self.tx.send(PreviewCmd::RefreshExtensionStatus);
+    }
+
+    /// Request macOS `OSSystemExtensionManager` activation of `NadirCameraExtension`.
+    pub fn install_extension(&self) {
+        let _ = self.tx.send(PreviewCmd::InstallExtension);
     }
 
     /// Stop live capture and release the camera device immediately.
@@ -129,7 +287,7 @@ pub struct PreviewRuntime {
 }
 
 impl PreviewRuntime {
-    /// Spawn the idle preview worker thread (does not open any camera until [`PreviewHandle::start`]).
+    /// Spawn the idle capture/preview worker thread (does not open any camera until started).
     pub fn start() -> Self {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Mutex::new(SharedPreviewState {
@@ -142,7 +300,6 @@ impl PreviewRuntime {
             .ok();
 
         let handle = PreviewHandle { tx, shared };
-        // Keep AVFoundation / UVC untouched until the user opens or refreshes live preview.
         Self { handle, thread }
     }
 
@@ -173,7 +330,9 @@ impl Drop for PreviewRuntime {
 pub fn pick_preferred_device(devices: &[String]) -> Option<String> {
     if let Some(d) = devices.iter().find(|n| {
         let lower = n.to_ascii_lowercase();
-        (lower.contains("tail 2") || lower.contains("tail2")) && !lower.contains("virtual")
+        (lower.contains("tail 2") || lower.contains("tail2"))
+            && !lower.contains("virtual")
+            && !lower.contains("nadir")
     }) {
         return Some(d.clone());
     }
@@ -189,7 +348,11 @@ pub fn pick_preferred_device(devices: &[String]) -> Option<String> {
     {
         return Some(d.clone());
     }
-    devices.first().cloned()
+    devices
+        .iter()
+        .find(|n| !n.to_ascii_lowercase().contains("nadir"))
+        .or_else(|| devices.first())
+        .cloned()
 }
 
 /// Build a deduplicated, ascending list of selectable preview resolutions combining
@@ -203,6 +366,30 @@ pub fn build_resolution_choices(supported: &[(u32, u32)]) -> Vec<(u32, u32)> {
     }
     out.sort_by_key(|&(w, h)| (u64::from(w) * u64::from(h), w, h));
     out
+}
+
+/// Build a deduplicated, ascending list of selectable capture resolutions.
+pub fn build_capture_resolution_choices(supported: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = STANDARD_CAPTURE_RESOLUTIONS.to_vec();
+    for &(w, h) in supported {
+        if w >= 640 && h >= 360 && !out.contains(&(w, h)) {
+            out.push((w, h));
+        }
+    }
+    out.sort_by_key(|&(w, h)| (u64::from(w) * u64::from(h), w, h));
+    out
+}
+
+/// Short button label for a resolution pair (e.g. `"4K"`, `"1080p"`).
+pub fn short_resolution_label(res: (u32, u32)) -> String {
+    match res {
+        (640, 360) => "360p".to_owned(),
+        (1280, 720) => "720p".to_owned(),
+        (1920, 1080) => "1080p".to_owned(),
+        (2560, 1440) => "1440p".to_owned(),
+        (3840, 2160) => "4K".to_owned(),
+        (w, h) => format!("{w}×{h}"),
+    }
 }
 
 /// Format a resolution option label (e.g. `"1280×720 (720p)"`).
@@ -260,10 +447,7 @@ fn fit_downscale_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u
     (dst_w, dst_h)
 }
 
-/// Fast bilinear downscale for packed 4-byte-per-pixel BGRA buffers.
-///
-/// Keeps preview rendering lightweight when another app (like OBS) has locked the UVC hardware
-/// format to 4K while the user selected a 720p or 1080p preview resolution.
+/// Fast bilinear downscale for packed 4-byte-per-pixel BGRA buffers (used by the `ccap-rs` fallback).
 fn downscale_bgra(
     src: Vec<u8>,
     src_w: u32,
@@ -282,7 +466,6 @@ fn downscale_bgra(
     let dh = dst_h as usize;
     let mut dst = vec![0u8; dw * dh * 4];
 
-    // Precompute source X coordinates and 8-bit fractional weights for speed.
     let mut x_map: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
     for dx in 0..dw {
         let fx = ((dx as f64 + 0.5) * (sw as f64) / (dw as f64) - 0.5).clamp(0.0, (sw - 1) as f64);
@@ -319,6 +502,141 @@ fn downscale_bgra(
     (dst, dst_w, dst_h)
 }
 
+fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPreviewState>>) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(helper_path) = locate_helper_binary() {
+            match MacCaptureHelper::spawn(&helper_path, Arc::clone(&shared)) {
+                Ok(helper) => {
+                    tracing::info!(
+                        "using native macOS capture helper at {}",
+                        helper_path.display()
+                    );
+                    run_macos_helper_worker(rx, shared, helper, helper_path);
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "native macOS capture helper failed to start, falling back to ccap-rs: {err}"
+                    );
+                    if let Ok(mut s) = shared.lock() {
+                        s.snapshot.warning = Some(format!(
+                            "Native macOS helper unavailable ({err}); using fallback preview"
+                        ));
+                        s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
+    run_ccap_worker(rx, shared);
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_helper_worker(
+    rx: mpsc::Receiver<PreviewCmd>,
+    shared: Arc<Mutex<SharedPreviewState>>,
+    mut helper: MacCaptureHelper,
+    helper_path: std::path::PathBuf,
+) {
+    while let Ok(cmd) = rx.recv() {
+        let res = match &cmd {
+            PreviewCmd::Shutdown => {
+                helper.shutdown();
+                return;
+            }
+            PreviewCmd::RefreshDevices => helper.list_devices(),
+            PreviewCmd::Start(params) => {
+                if let Ok(mut s) = shared.lock() {
+                    s.snapshot.capture_resolution = params.capture_resolution;
+                    s.snapshot.target_fps = params.capture_fps;
+                    s.snapshot.lock_capture_config = params.lock_config;
+                    s.snapshot.target_resolution = params.preview_resolution;
+                    s.snapshot.error = None;
+                    s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
+                }
+                helper.start(params)
+            }
+            PreviewCmd::UpdateOutputs {
+                preview_enabled,
+                preview_resolution,
+                virtual_cameras,
+            } => {
+                if let Ok(mut s) = shared.lock() {
+                    s.snapshot.target_resolution = *preview_resolution;
+                    if !*preview_enabled {
+                        s.snapshot.latest_frame = None;
+                    }
+                    s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
+                }
+                helper.update_outputs(*preview_enabled, *preview_resolution, virtual_cameras)
+            }
+            PreviewCmd::SyncVirtualCameras(roster) => helper.sync_virtual_cameras(roster),
+            PreviewCmd::SetLockConfig(lock_config) => {
+                if let Ok(mut s) = shared.lock() {
+                    s.snapshot.lock_capture_config = *lock_config;
+                    s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
+                }
+                helper.set_lock_config(*lock_config)
+            }
+            PreviewCmd::RefreshExtensionStatus => helper.extension_status(),
+            PreviewCmd::InstallExtension => helper.install_extension(),
+            PreviewCmd::Stop => {
+                if let Ok(mut s) = shared.lock() {
+                    s.snapshot.running = false;
+                    s.snapshot.fps = 0.0;
+                    s.snapshot.lock_state = CaptureLockState::Idle;
+                    s.snapshot.active_virtual_cameras.clear();
+                    s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
+                }
+                helper.stop()
+            }
+        };
+        if let Err(err) = res {
+            tracing::warn!("macOS capture helper command failed ({err}); attempting respawn");
+            match MacCaptureHelper::spawn(&helper_path, Arc::clone(&shared)) {
+                Ok(mut fresh) => {
+                    let retry = match &cmd {
+                        PreviewCmd::RefreshDevices => fresh.list_devices(),
+                        PreviewCmd::Start(params) => fresh.start(params),
+                        PreviewCmd::UpdateOutputs {
+                            preview_enabled,
+                            preview_resolution,
+                            virtual_cameras,
+                        } => fresh.update_outputs(
+                            *preview_enabled,
+                            *preview_resolution,
+                            virtual_cameras,
+                        ),
+                        PreviewCmd::SyncVirtualCameras(roster) => {
+                            fresh.sync_virtual_cameras(roster)
+                        }
+                        PreviewCmd::SetLockConfig(lock) => fresh.set_lock_config(*lock),
+                        PreviewCmd::RefreshExtensionStatus => fresh.extension_status(),
+                        PreviewCmd::InstallExtension => fresh.install_extension(),
+                        PreviewCmd::Stop => fresh.stop(),
+                        PreviewCmd::Shutdown => Ok(()),
+                    };
+                    helper = fresh;
+                    if let Err(retry_err) = retry
+                        && let Ok(mut s) = shared.lock()
+                    {
+                        s.snapshot.error = Some(retry_err);
+                        s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
+                    }
+                }
+                Err(spawn_err) => {
+                    if let Ok(mut s) = shared.lock() {
+                        s.snapshot.error = Some(format!("{err} (respawn failed: {spawn_err})"));
+                        s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
+    helper.shutdown();
+}
+
 fn push_frame_to_shared(
     shared: &Arc<Mutex<SharedPreviewState>>,
     image: Arc<RenderImage>,
@@ -347,13 +665,15 @@ fn stop_active_provider(
     if let Ok(mut state) = shared.lock() {
         state.snapshot.running = false;
         state.snapshot.fps = 0.0;
+        state.snapshot.lock_state = CaptureLockState::Idle;
         if clear_frame {
             state.snapshot.latest_frame = None;
         }
+        state.snapshot.meta_seq = state.snapshot.meta_seq.wrapping_add(1);
     }
 }
 
-fn refresh_device_list(shared: &Arc<Mutex<SharedPreviewState>>) -> Vec<String> {
+fn refresh_device_list_ccap(shared: &Arc<Mutex<SharedPreviewState>>) -> Vec<String> {
     let devices = Provider::new()
         .and_then(|p| p.list_devices())
         .unwrap_or_default();
@@ -367,6 +687,7 @@ fn refresh_device_list(shared: &Arc<Mutex<SharedPreviewState>>) -> Vec<String> {
         if !still_present {
             state.snapshot.selected_device = pick_preferred_device(&devices);
         }
+        state.snapshot.meta_seq = state.snapshot.meta_seq.wrapping_add(1);
     }
     devices
 }
@@ -391,18 +712,20 @@ fn format_capture_error(
     }
 }
 
-fn open_provider(
-    requested_device: Option<String>,
-    target_resolution: Option<(u32, u32)>,
+fn open_provider_ccap(
+    params: &CaptureStartParams,
     shared: &Arc<Mutex<SharedPreviewState>>,
     last_ccap_error: &Arc<Mutex<Option<String>>>,
 ) -> Result<Provider, String> {
     if let Ok(mut guard) = last_ccap_error.lock() {
         *guard = None;
     }
-    let devices = refresh_device_list(shared);
-    let chosen = requested_device
+    let devices = refresh_device_list_ccap(shared);
+    let chosen = params
+        .device
+        .as_ref()
         .filter(|d| !d.trim().is_empty())
+        .cloned()
         .or_else(|| pick_preferred_device(&devices));
 
     let Some(device_name) = chosen else {
@@ -414,7 +737,7 @@ fn open_provider(
     provider
         .set_pixel_format(PixelFormat::Bgra32)
         .map_err(|e| format!("failed to set BGRA32 output format: {e}"))?;
-    if let Some((w, h)) = target_resolution {
+    if let Some((w, h)) = params.capture_resolution.or(params.preview_resolution) {
         let _ = provider.set_resolution(w, h);
     }
     provider
@@ -426,8 +749,6 @@ fn open_provider(
                 last_ccap_error,
             )
         })?;
-    // `ccap-rs` recreates the underlying provider handle inside `open_device(Some(_), _)`,
-    // so reapply BGRA32 output format afterwards (keeps Windows/Linux consistent with macOS).
     let _ = provider.set_pixel_format(PixelFormat::Bgra32);
 
     let supported_resolutions: Vec<(u32, u32)> = provider
@@ -452,19 +773,23 @@ fn open_provider(
         state.snapshot.running = true;
         state.snapshot.selected_device = Some(device_name);
         state.snapshot.supported_resolutions = supported_resolutions;
-        state.snapshot.target_resolution = target_resolution;
+        state.snapshot.capture_resolution = params.capture_resolution;
+        state.snapshot.target_fps = params.capture_fps;
+        state.snapshot.lock_capture_config = params.lock_config;
+        state.snapshot.target_resolution = params.preview_resolution;
+        state.snapshot.lock_state = CaptureLockState::Cooperative;
         state.snapshot.error = None;
+        state.snapshot.meta_seq = state.snapshot.meta_seq.wrapping_add(1);
     }
 
     Ok(provider)
 }
 
-fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPreviewState>>) {
+fn run_ccap_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPreviewState>>) {
     let last_ccap_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let err_slot = Arc::clone(&last_ccap_error);
     Provider::set_global_error_callback(move |_code, msg| {
         if let Ok(mut guard) = err_slot.lock() {
-            // Preserve an authorization failure instead of letting follow-up errors overwrite it.
             let already_auth = guard
                 .as_deref()
                 .is_some_and(|m| m.to_ascii_lowercase().contains("not authorized"));
@@ -481,7 +806,6 @@ fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPr
     let mut measured_fps: f32 = 0.0;
 
     loop {
-        // When idle, block until a command arrives (zero CPU usage).
         let pending_cmd = if provider.is_none() {
             match rx.recv() {
                 Ok(cmd) => Some(cmd),
@@ -502,30 +826,57 @@ fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPr
                     break;
                 }
                 PreviewCmd::RefreshDevices => {
-                    refresh_device_list(&shared);
+                    refresh_device_list_ccap(&shared);
                 }
                 PreviewCmd::Stop => {
                     stop_active_provider(&mut provider, &shared, false);
                 }
-                PreviewCmd::Start {
-                    device,
-                    target_resolution,
-                } => {
+                PreviewCmd::Start(params) => {
                     stop_active_provider(&mut provider, &shared, false);
-                    target_res = target_resolution;
+                    target_res = params.preview_resolution;
                     fps_window_start = Instant::now();
                     fps_frames = 0;
                     measured_fps = 0.0;
-                    match open_provider(device, target_resolution, &shared, &last_ccap_error) {
+                    match open_provider_ccap(&params, &shared, &last_ccap_error) {
                         Ok(p) => provider = Some(p),
                         Err(err) => {
                             tracing::warn!("preview start failed: {err}");
                             if let Ok(mut state) = shared.lock() {
                                 state.snapshot.running = false;
-                                state.snapshot.target_resolution = target_resolution;
+                                state.snapshot.target_resolution = params.preview_resolution;
                                 state.snapshot.error = Some(err);
+                                state.snapshot.meta_seq = state.snapshot.meta_seq.wrapping_add(1);
                             }
                         }
+                    }
+                }
+                PreviewCmd::UpdateOutputs {
+                    preview_resolution, ..
+                } => {
+                    target_res = preview_resolution;
+                    if let Ok(mut state) = shared.lock() {
+                        state.snapshot.target_resolution = preview_resolution;
+                        state.snapshot.meta_seq = state.snapshot.meta_seq.wrapping_add(1);
+                    }
+                }
+                PreviewCmd::SetLockConfig(lock_config) => {
+                    if let Ok(mut state) = shared.lock() {
+                        state.snapshot.lock_capture_config = lock_config;
+                        state.snapshot.meta_seq = state.snapshot.meta_seq.wrapping_add(1);
+                    }
+                }
+                PreviewCmd::SyncVirtualCameras(_) | PreviewCmd::RefreshExtensionStatus => {}
+                PreviewCmd::InstallExtension => {
+                    if let Ok(mut state) = shared.lock() {
+                        state.snapshot.extension_status = ExtensionStatus {
+                            state: ExtensionState::NotInstalled,
+                            message: Some(
+                                "Build and launch Nadir.app (via macos/package.sh) to activate virtual cameras"
+                                    .to_owned(),
+                            ),
+                            registered_device_count: 0,
+                        };
+                        state.snapshot.meta_seq = state.snapshot.meta_seq.wrapping_add(1);
                     }
                 }
             }
@@ -559,7 +910,6 @@ fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPr
                 let Some(rgba_buf) = RgbaImage::from_raw(render_w, render_h, final_bytes) else {
                     continue;
                 };
-                // GPUI RenderImage expects BGRA byte order stored inside `image::Frame(RgbaImage)`.
                 let render_image = Arc::new(RenderImage::new(vec![Frame::new(rgba_buf)]));
 
                 fps_frames += 1;
@@ -599,6 +949,7 @@ mod tests {
     fn prefers_tail2_then_obsbot_then_first_device() {
         let list = vec![
             "FaceTime HD Camera".to_owned(),
+            "Nadir Camera 1".to_owned(),
             "OBS Virtual Camera".to_owned(),
             "OBSBOT Tail 2 Camera".to_owned(),
         ];
@@ -607,7 +958,11 @@ mod tests {
             Some("OBSBOT Tail 2 Camera".to_owned())
         );
 
-        let fallback = vec!["FaceTime HD Camera".to_owned(), "OBSBOT Tiny".to_owned()];
+        let fallback = vec![
+            "Nadir Camera 1".to_owned(),
+            "FaceTime HD Camera".to_owned(),
+            "OBSBOT Tiny".to_owned(),
+        ];
         assert_eq!(
             pick_preferred_device(&fallback),
             Some("OBSBOT Tiny".to_owned())
@@ -618,7 +973,6 @@ mod tests {
 
     #[test]
     fn unpack_bgra_strips_row_padding() {
-        // 2x2 BGRA image with stride = 12 bytes (4 bytes padding per row).
         let raw = vec![
             1, 2, 3, 255, 4, 5, 6, 255, 99, 99, 99, 99, // row 0 + pad
             7, 8, 9, 255, 10, 11, 12, 255, 88, 88, 88, 88, // row 1 + pad
@@ -639,7 +993,6 @@ mod tests {
         assert_eq!(fit_downscale_size(1280, 720, 1920, 1080), (1280, 720));
         assert_eq!(fit_downscale_size(1080, 1920, 1280, 720), (405, 720));
 
-        // Solid BGRA color downscale stays exact.
         let mut src = Vec::with_capacity(4 * 4 * 4);
         for _ in 0..16 {
             src.extend_from_slice(&[10, 20, 30, 255]);
@@ -660,5 +1013,19 @@ mod tests {
         assert_eq!(choices.iter().filter(|&&r| r == (1920, 1080)).count(), 1);
         assert_eq!(choices.first(), Some(&(640, 360)));
         assert_eq!(choices.last(), Some(&(3840, 2160)));
+    }
+
+    #[test]
+    fn capture_resolutions_and_labels_format_cleanly() {
+        let choices = build_capture_resolution_choices(&[(3840, 2160), (320, 240)]);
+        assert!(!choices.contains(&(320, 240)));
+        assert_eq!(choices.last(), Some(&(3840, 2160)));
+        assert_eq!(short_resolution_label((3840, 2160)), "4K");
+        assert_eq!(short_resolution_label((1920, 1080)), "1080p");
+        assert_eq!(CaptureLockState::Cooperative.short_label(), "Cooperative");
+        assert_eq!(
+            CaptureLockState::ExternalLock.short_label(),
+            "External Lock"
+        );
     }
 }
