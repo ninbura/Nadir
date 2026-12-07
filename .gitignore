@@ -4,3 +4,7 @@
 *.swo
 .env
 .env.*
+/macos/Config/Local.xcconfig
+/macos/build/
+/macos/.extension_build_number
+*.cstemp

@@ -26,6 +26,66 @@ pub const DEFAULT_ROLL_ENCODER_DEADBAND_DEG: f64 = 0.15;
 /// across restarts).
 pub const DEFAULT_CAMERA_ID: Uuid = Uuid::from_u128(0x6e616469_722d6361_6d657261_00000001);
 
+/// Deterministic CoreMediaIO device UUID for the primary `"Nadir Camera 1"` virtual camera.
+/// Matches the bootstrap device registered by `NadirCameraExtension`.
+pub const DEFAULT_VIRTUAL_CAMERA_ID: Uuid = Uuid::from_u128(0x6e616469_722d7663_616d2d64_65760001);
+
+/// Deterministic CoreMediaIO source stream UUID for the primary virtual camera.
+pub const DEFAULT_VIRTUAL_CAMERA_SOURCE_STREAM_ID: Uuid =
+    Uuid::from_u128(0x6e616469_722d7663_616d2d73_72630001);
+
+/// Deterministic CoreMediaIO sink stream UUID for the primary virtual camera.
+pub const DEFAULT_VIRTUAL_CAMERA_SINK_STREAM_ID: Uuid =
+    Uuid::from_u128(0x6e616469_722d7663_616d2d73_6e6b0001);
+
+/// Maximum number of dynamic virtual cameras Nadir exposes simultaneously.
+pub const MAX_VIRTUAL_CAMERAS: usize = 8;
+
+/// Persistent configuration for one virtual camera output exposed by Nadir's macOS `CMIOExtension`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualCameraConfig {
+    /// Stable CoreMediaIO device UUID (`CMIOExtensionDevice.deviceID`).
+    pub id: Uuid,
+    /// Stable CoreMediaIO source stream UUID (consumer apps read frames here).
+    pub source_stream_id: Uuid,
+    /// Stable CoreMediaIO sink stream UUID (Nadir pushes frames here).
+    pub sink_stream_id: Uuid,
+    /// User-visible camera name shown in macOS camera pickers (e.g. `"Nadir Camera 1"`).
+    pub name: String,
+    /// Whether Nadir actively publishes frames to this virtual camera while capture runs.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional output resolution `(width, height)`. `None` passes through the capture resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_resolution: Option<(u32, u32)>,
+}
+
+impl VirtualCameraConfig {
+    /// Create the default primary virtual camera matching the extension's bootstrap UUIDs.
+    pub fn default_primary() -> Self {
+        Self {
+            id: DEFAULT_VIRTUAL_CAMERA_ID,
+            source_stream_id: DEFAULT_VIRTUAL_CAMERA_SOURCE_STREAM_ID,
+            sink_stream_id: DEFAULT_VIRTUAL_CAMERA_SINK_STREAM_ID,
+            name: "Nadir Camera 1".to_owned(),
+            enabled: true,
+            output_resolution: None,
+        }
+    }
+
+    /// Create a new dynamic virtual camera with fresh random stable UUIDs.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            source_stream_id: Uuid::new_v4(),
+            sink_stream_id: Uuid::new_v4(),
+            name: name.into(),
+            enabled: true,
+            output_resolution: None,
+        }
+    }
+}
+
 /// Desktop UI color theme preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,9 +128,19 @@ pub struct CameraProfile {
     /// Optional preferred local UVC preview device name for this camera.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_device: Option<String>,
-    /// Optional preferred preview render resolution `(width, height)`.
+    /// Optional preferred GPUI preview render resolution `(width, height)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_resolution: Option<(u32, u32)>,
+    /// Optional hardware UVC capture resolution `(width, height)` (`None` = Auto / highest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_resolution: Option<(u32, u32)>,
+    /// Optional locked hardware capture frame rate in fps (`None` = Auto, or e.g. 24/30/60/120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_fps: Option<u32>,
+    /// Whether Nadir retains exclusive AVFoundation configuration ownership while capturing.
+    /// `false` (default) uses cooperative configure -> start -> unlock mode.
+    #[serde(default)]
+    pub lock_capture_config: bool,
 }
 
 impl CameraProfile {
@@ -88,6 +158,9 @@ impl CameraProfile {
             boot_shot_id: None,
             preview_device: None,
             preview_resolution: None,
+            capture_resolution: None,
+            capture_fps: None,
+            lock_capture_config: false,
         }
     }
 }
@@ -128,6 +201,9 @@ pub struct Config {
     /// Currently selected active camera profile UUID.
     #[serde(default)]
     pub active_camera_id: Option<Uuid>,
+    /// Configured dynamic virtual cameras exposed by Nadir's macOS `CMIOExtension`.
+    #[serde(default)]
+    pub virtual_cameras: Vec<VirtualCameraConfig>,
 }
 
 fn default_api_port() -> u16 {
@@ -160,6 +236,7 @@ impl Default for Config {
             theme: AppTheme::Dark,
             cameras: Vec::new(),
             active_camera_id: None,
+            virtual_cameras: Vec::new(),
         }
     }
 }
@@ -183,6 +260,9 @@ impl Config {
                 boot_shot_id: self.boot_shot_id,
                 preview_device: None,
                 preview_resolution: None,
+                capture_resolution: None,
+                capture_fps: None,
+                lock_capture_config: false,
             };
             let id = profile.id;
             self.cameras.push(profile);
@@ -196,6 +276,36 @@ impl Config {
         self.active_camera_id = Some(active_id);
         self.sync_legacy_fields_from_active();
         active_id
+    }
+
+    /// Ensure at least one primary [`VirtualCameraConfig`] exists so Nadir always has a
+    /// stable bootstrap virtual camera matching `NadirCameraExtension`.
+    pub fn ensure_virtual_cameras(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.virtual_cameras.retain(|vc| seen.insert(vc.id));
+
+        if let Some(pos) = self
+            .virtual_cameras
+            .iter()
+            .position(|vc| vc.id == DEFAULT_VIRTUAL_CAMERA_ID)
+        {
+            if pos != 0 {
+                let primary = self.virtual_cameras.remove(pos);
+                self.virtual_cameras.insert(0, primary);
+            }
+        } else {
+            self.virtual_cameras
+                .insert(0, VirtualCameraConfig::default_primary());
+        }
+
+        if self.virtual_cameras.len() > MAX_VIRTUAL_CAMERAS {
+            self.virtual_cameras.truncate(MAX_VIRTUAL_CAMERAS);
+        }
+        for (idx, vc) in self.virtual_cameras.iter_mut().enumerate() {
+            if vc.name.trim().is_empty() {
+                vc.name = format!("Nadir Camera {}", idx + 1);
+            }
+        }
     }
 
     /// Borrow the currently selected camera profile, if initialized.
@@ -341,11 +451,48 @@ mod tests {
             theme: AppTheme::Light,
             active_camera_id: Some(cam1.id),
             cameras: vec![cam1, cam2],
+            virtual_cameras: vec![
+                VirtualCameraConfig::default_primary(),
+                VirtualCameraConfig {
+                    output_resolution: Some((1920, 1080)),
+                    ..VirtualCameraConfig::new("Nadir Discord")
+                },
+            ],
         };
         cfg.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded, cfg);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ensure_virtual_cameras_seeds_primary_and_fixes_blank_names() {
+        let mut cfg = Config::default();
+        cfg.ensure_virtual_cameras();
+        assert_eq!(cfg.virtual_cameras.len(), 1);
+        assert_eq!(cfg.virtual_cameras[0].id, DEFAULT_VIRTUAL_CAMERA_ID);
+        assert_eq!(cfg.virtual_cameras[0].name, "Nadir Camera 1");
+
+        cfg.virtual_cameras[0].name = "   ".to_owned();
+        cfg.ensure_virtual_cameras();
+        assert_eq!(cfg.virtual_cameras[0].name, "Nadir Camera 1");
+
+        // Primary at the end past MAX_VIRTUAL_CAMERAS is promoted to index 0 before truncation,
+        // and duplicate IDs are removed.
+        let mut extras: Vec<VirtualCameraConfig> = (0..MAX_VIRTUAL_CAMERAS + 2)
+            .map(|i| VirtualCameraConfig::new(format!("Cam {i}")))
+            .collect();
+        let dup = extras[0].clone();
+        extras.push(dup);
+        extras.push(VirtualCameraConfig::default_primary());
+        cfg.virtual_cameras = extras;
+        cfg.ensure_virtual_cameras();
+        assert_eq!(cfg.virtual_cameras.len(), MAX_VIRTUAL_CAMERAS);
+        assert_eq!(cfg.virtual_cameras[0].id, DEFAULT_VIRTUAL_CAMERA_ID);
+        assert_eq!(
+            DEFAULT_VIRTUAL_CAMERA_ID.to_string().to_uppercase(),
+            "6E616469-722D-7663-616D-2D6465760001"
+        );
     }
 
     #[test]
