@@ -1421,20 +1421,7 @@ impl NadirView {
         let is_popped = self.preview_popped.load(Ordering::Acquire);
         let preview_active = self.preview_visible || is_popped;
 
-        let power_control = if is_hibernating {
-            div().child(
-                Button::new("wake")
-                    .xsmall()
-                    .primary()
-                    .label("Wake")
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.backend.send_command(Command::Wake {
-                            wait_for_unstow: true,
-                            recall_boot_shot: this.snapshot.boot_shot_id.is_some(),
-                        });
-                    })),
-            )
-        } else if is_connected && self.confirm_sleep {
+        let power_control = if is_connected && self.confirm_sleep {
             div()
                 .flex()
                 .items_center()
@@ -1471,7 +1458,23 @@ impl NadirView {
                     })),
             )
         } else {
-            div()
+            // Always show Wake when disconnected/hibernating (never hide behind network reachability);
+            // clicking it while unreachable surfaces a clear network/permission warning banner.
+            let mut wake_btn = Button::new("wake")
+                .xsmall()
+                .label("Wake")
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.backend.send_command(Command::Wake {
+                        wait_for_unstow: true,
+                        recall_boot_shot: this.snapshot.boot_shot_id.is_some(),
+                    });
+                }));
+            wake_btn = if is_hibernating {
+                wake_btn.primary()
+            } else {
+                wake_btn.ghost()
+            };
+            div().child(wake_btn)
         };
 
         let cam_count_tag = if self.snapshot.cameras.len() > 1 {

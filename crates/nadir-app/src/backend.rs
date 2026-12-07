@@ -1171,7 +1171,7 @@ impl BackendEngine {
                     st.power_state = PowerState::Unreachable;
                 });
                 if announce {
-                    self.set_banner(true, format!("Camera at {ip} is unreachable"));
+                    self.set_banner(true, format_unreachable_hint(ip));
                 }
                 return;
             }
@@ -2406,7 +2406,9 @@ impl BackendEngine {
                 self.set_moving(true, Some(MotionReason::Wake));
                 let wake_res = wake_camera(&http, wait_for_unstow).await;
                 self.set_moving(false, None);
-                wake_res.map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+                wake_res.map_err(|e| {
+                    CommandError::new(core_error_to_code(&e), format_wake_error(ip, &e))
+                })?;
 
                 self.try_connect(active_id, ip, false).await;
 
@@ -2798,6 +2800,45 @@ impl BackendEngine {
         };
         self.set_banner(false, format!("Removed camera {removed_name:?}"));
     }
+}
+
+fn format_unreachable_hint(ip: IpAddr) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "Camera at {ip} is unreachable — check camera power and macOS System Settings > Privacy & Security > Local Network"
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        format!("Camera at {ip} is unreachable")
+    }
+}
+
+fn format_wake_error(ip: IpAddr, err: &nadir_core::Error) -> String {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    let looks_like_network_block = lower.contains("no route to host")
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("error sending request")
+        || lower.contains("connection refused")
+        || lower.contains("timed out");
+    if looks_like_network_block {
+        #[cfg(target_os = "macos")]
+        {
+            return format!(
+                "Cannot reach camera at {ip} to wake it — if Local Network access hasn't been granted, enable Nadir in macOS System Settings > Privacy & Security > Local Network (and verify the camera is powered/connected)"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return format!(
+                "Cannot reach camera at {ip} to wake it — check network connectivity and camera power ({msg})"
+            );
+        }
+    }
+    msg
 }
 
 async fn run_backend_loop(

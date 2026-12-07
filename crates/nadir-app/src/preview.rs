@@ -265,7 +265,7 @@ fn fit_downscale_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u
 /// Keeps preview rendering lightweight when another app (like OBS) has locked the UVC hardware
 /// format to 4K while the user selected a 720p or 1080p preview resolution.
 fn downscale_bgra(
-    src: &[u8],
+    src: Vec<u8>,
     src_w: u32,
     src_h: u32,
     target_w: u32,
@@ -273,7 +273,7 @@ fn downscale_bgra(
 ) -> (Vec<u8>, u32, u32) {
     let (dst_w, dst_h) = fit_downscale_size(src_w, src_h, target_w, target_h);
     if dst_w == src_w && dst_h == src_h {
-        return (src.to_vec(), src_w, src_h);
+        return (src, src_w, src_h);
     }
 
     let sw = src_w as usize;
@@ -552,7 +552,7 @@ fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPr
                 };
 
                 let (final_bytes, render_w, render_h) = match target_res {
-                    Some((tw, th)) => downscale_bgra(&packed, src_w, src_h, tw, th),
+                    Some((tw, th)) => downscale_bgra(packed, src_w, src_h, tw, th),
                     None => (packed, src_w, src_h),
                 };
 
@@ -644,7 +644,7 @@ mod tests {
         for _ in 0..16 {
             src.extend_from_slice(&[10, 20, 30, 255]);
         }
-        let (out, w, h) = downscale_bgra(&src, 4, 4, 2, 2);
+        let (out, w, h) = downscale_bgra(src, 4, 4, 2, 2);
         assert_eq!((w, h), (2, 2));
         assert_eq!(out.len(), 2 * 2 * 4);
         for px in out.as_chunks::<4>().0 {
