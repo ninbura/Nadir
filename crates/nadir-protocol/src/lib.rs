@@ -18,10 +18,10 @@ pub use schema::{
 };
 pub use types::{
     AntiFlickerMode, AxisLock, CameraStatusPayload, ErrorCode, ExposureSettings, FocusSettings,
-    GimbalTelemetry, HARDWARE_PRESET_SLOT_MAX, HTTP_ZOOM_SPEED_MAX, ImageSettings, MAX_AI_MODE_LEN,
-    MAX_REQUEST_ID_LEN, MotionReason, NudgeAxis, Orientation, PAN_LIMIT_DEG, PictureSettings,
-    PowerState, ROLL_BIAS_MAX, ROLL_BIAS_MIN, RecallSummary, Shot, TILT_LIMIT_DEG, VISCA_SPEED_MAX,
-    VISCA_SPEED_MIN, WhiteBalanceSettings, ZOOM_MAX, ZOOM_MIN,
+    GimbalTelemetry, HARDWARE_PRESET_SLOT_MAX, HTTP_ZOOM_SPEED_MAX, ImageSettings,
+    LinkedCameraPose, MAX_AI_MODE_LEN, MAX_REQUEST_ID_LEN, MotionReason, NudgeAxis, Orientation,
+    PAN_LIMIT_DEG, PictureSettings, PowerState, ROLL_BIAS_MAX, ROLL_BIAS_MIN, RecallSummary, Shot,
+    TILT_LIMIT_DEG, VISCA_SPEED_MAX, VISCA_SPEED_MIN, WhiteBalanceSettings, ZOOM_MAX, ZOOM_MIN,
 };
 pub use version::{
     DEFAULT_API_HOST, DEFAULT_API_PORT, DEFAULT_WS_PATH, PROTOCOL_VERSION, ProtocolVersion,

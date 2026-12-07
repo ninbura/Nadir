@@ -1,72 +1,142 @@
 //! Main GPUI desktop window for Nadir.
 
 pub mod joystick;
+pub mod preview_panel;
+pub mod theme;
 
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Sizable as _, StyledExt as _};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _, TitleBar};
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px, rgb, rgba,
+    AnyWindowHandle, AppContext as _, Bounds, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit,
+    ParentElement as _, Render, RenderImage, SharedString, Size, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, Task, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, div, img, point, px, rgb, rgba,
 };
+use nadir_core::AppTheme;
 use nadir_protocol::{
     AntiFlickerMode, AxisLock, Command, ExposureSettings, FocusSettings, ImageSettings, NudgeAxis,
-    Orientation, PictureSettings, PowerState, WhiteBalanceSettings,
+    Orientation, PAN_LIMIT_DEG, PictureSettings, PowerState, ROLL_BIAS_MAX, ROLL_BIAS_MIN,
+    TILT_LIMIT_DEG, WhiteBalanceSettings, ZOOM_MAX, ZOOM_MIN,
 };
 use uuid::Uuid;
 
 use crate::backend::{AppSnapshot, BackendHandle, UI_CALLER_ID};
+use crate::preview::{
+    PreviewHandle, PreviewSnapshot, build_resolution_choices, format_resolution_label,
+};
 use crate::ui::joystick::VirtualJoystick;
+use crate::ui::preview_panel::{PreviewWindowView, UNIFIED_TITLE_BAR_HEIGHT_PX};
+use crate::ui::theme::apply_nadir_theme;
 
 const NUDGE_STEPS_DEG: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
 const ZOOM_HOLD_PAUSE_MS: u64 = 60;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShotFilter {
+    ActiveCamera,
+    All,
+    LinkedOnly,
+}
+
 /// Root desktop view rendered inside Nadir's main GPUI window.
 pub struct NadirView {
     backend: BackendHandle,
+    preview: PreviewHandle,
     snapshot: AppSnapshot,
-    joystick: Entity<VirtualJoystick>,
+    preview_snapshot: PreviewSnapshot,
+    /// Last `RenderImage` actually painted inline by this window, dropped cleanly from GPU atlas on swap.
+    rendered_preview_frame: Option<Arc<RenderImage>>,
+    last_preview_seq: u64,
+    active_theme: AppTheme,
+    /// Value snapshot when each numeric input received focus so untouched Blur events never fire commands.
+    focus_values: HashMap<&'static str, String>,
+    /// True after editing either Pan or Tilt target input until submitted or camera changes.
+    pan_tilt_dirty: bool,
+
+    // Layout & chrome state
+    menu_open: bool,
+    camera_bar_open: bool,
+    preview_visible: bool,
+    preview_popped: Arc<AtomicBool>,
+    preview_dock_requested: Arc<AtomicBool>,
+    popout_window: Option<AnyWindowHandle>,
+    shot_filter: ShotFilter,
+    link_all_on_save: bool,
+
+    // Camera switcher & manager inputs
     ip_input: Entity<InputState>,
+    new_cam_name_input: Entity<InputState>,
+    new_cam_ip_input: Entity<InputState>,
+    editing_cam_id: Option<Uuid>,
+    edit_cam_name_input: Entity<InputState>,
+    edit_cam_ip_input: Entity<InputState>,
+
+    // Shots state
     shot_name_input: Entity<InputState>,
     rename_input: Entity<InputState>,
     renaming_shot_id: Option<Uuid>,
     include_image_on_save: bool,
     confirm_boot_home: bool,
     confirm_sleep: bool,
-    nudge_step_deg: f64,
 
-    // Zoom & roll sliders
+    // Motion & joystick
+    joystick: Entity<VirtualJoystick>,
+    nudge_step_deg: f64,
+    nudge_step_input: Entity<InputState>,
+    pan_target_input: Entity<InputState>,
+    tilt_target_input: Entity<InputState>,
+    speed_input: Entity<InputState>,
+
+    // Zoom & roll sliders + direct numeric inputs
     zoom_slider: Entity<SliderState>,
+    zoom_input: Entity<InputState>,
     roll_slider: Entity<SliderState>,
+    roll_input: Entity<InputState>,
     zoom_dragging: bool,
     roll_dragging: bool,
     zoom_hold_dir: Option<f64>,
     _zoom_hold_task: Option<Task<()>>,
 
-    // Image panel draft state
+    // Image panel draft state + direct numeric inputs
     exp_auto: bool,
     exp_mode: i32,
     exp_ev_slider: Entity<SliderState>,
+    exp_ev_input: Entity<InputState>,
     exp_iso: u32,
+    exp_iso_input: Entity<InputState>,
     exp_shutter: u32,
+    exp_shutter_input: Entity<InputState>,
     wb_auto: bool,
     wb_kelvin_slider: Entity<SliderState>,
+    wb_kelvin_input: Entity<InputState>,
     focus_mode: String,
     focus_auto_region: String,
     focus_pos_slider: Entity<SliderState>,
+    focus_pos_input: Entity<InputState>,
     pic_mode: u32,
     pic_luma_slider: Entity<SliderState>,
+    pic_luma_input: Entity<InputState>,
     pic_contrast_slider: Entity<SliderState>,
+    pic_contrast_input: Entity<InputState>,
     pic_saturation_slider: Entity<SliderState>,
+    pic_saturation_input: Entity<InputState>,
     pic_sharpness_slider: Entity<SliderState>,
+    pic_sharpness_input: Entity<InputState>,
     pic_tone_slider: Entity<SliderState>,
+    pic_tone_input: Entity<InputState>,
     img_mirror: bool,
     img_anti_flicker: AntiFlickerMode,
     img_hdr: bool,
@@ -76,9 +146,58 @@ pub struct NadirView {
     _subscriptions: Vec<Subscription>,
 }
 
+fn new_num_input(
+    initial: impl Into<String>,
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut Context<NadirView>,
+) -> Entity<InputState> {
+    let init = initial.into();
+    cx.new(|cx| {
+        let mut s = InputState::new(window, cx).placeholder(placeholder);
+        s.set_value(init, window, cx);
+        s
+    })
+}
+
+fn parse_clamped_f64(raw: &str, min: f64, max: f64) -> Option<f64> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    Some(v.clamp(min, max))
+}
+
+fn parse_clamped_u32(raw: &str, min: u32, max: u32) -> Option<u32> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    Some((v.round() as i64).clamp(i64::from(min), i64::from(max)) as u32)
+}
+
+fn sync_input_if_unfocused(
+    input: &Entity<InputState>,
+    text: String,
+    window: &mut Window,
+    cx: &mut Context<NadirView>,
+) {
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    if !focused && input.read(cx).value().as_str() != text.as_str() {
+        input.update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+}
+
 impl NadirView {
-    pub fn new(backend: BackendHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        backend: BackendHandle,
+        preview: PreviewHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let snapshot = backend.snapshot();
+        let preview_snapshot = preview.snapshot();
+        let active_theme = snapshot.config.theme;
         let initial_ip = snapshot
             .camera_ip
             .map(|ip| ip.to_string())
@@ -93,24 +212,47 @@ impl NadirView {
             }
             state
         });
+        let new_cam_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Camera name (e.g. Side Angle)"));
+        let new_cam_ip_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("IP address (optional)"));
+        let edit_cam_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Camera name"));
+        let edit_cam_ip_input = cx.new(|cx| InputState::new(window, cx).placeholder("IP address"));
+
         let shot_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New shot name…"));
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Rename shot…"));
+
+        let initial_pan = snapshot.status.pan_deg.unwrap_or(0.0);
+        let initial_tilt = snapshot.status.tilt_deg.unwrap_or(0.0);
+        let initial_zoom = snapshot.status.zoom.unwrap_or(1.0);
+        let initial_roll = snapshot.status.roll_bias.unwrap_or(0.0);
+        let initial_speed = snapshot.config.default_speed;
+
+        let pan_target_input = new_num_input(format!("{initial_pan:.1}"), "0.0", window, cx);
+        let tilt_target_input = new_num_input(format!("{initial_tilt:.1}"), "0.0", window, cx);
+        let nudge_step_input = new_num_input("1.0", "1.0", window, cx);
+        let speed_input = new_num_input(format!("{initial_speed}"), "16", window, cx);
 
         let zoom_slider = cx.new(|_| {
             SliderState::new()
                 .min(1.0)
                 .max(12.0)
                 .step(0.05)
-                .default_value(snapshot.status.zoom.unwrap_or(1.0) as f32)
+                .default_value(initial_zoom as f32)
         });
+        let zoom_input = new_num_input(format!("{initial_zoom:.2}"), "1.00", window, cx);
+
         let roll_slider = cx.new(|_| {
             SliderState::new()
                 .min(-10.0)
                 .max(10.0)
                 .step(0.1)
-                .default_value(snapshot.status.roll_bias.unwrap_or(0.0) as f32)
+                .default_value(initial_roll as f32)
         });
+        let roll_input = new_num_input(format!("{initial_roll:.1}"), "0.0", window, cx);
+
         let exp_ev_slider = cx.new(|_| {
             SliderState::new()
                 .min(-3.0)
@@ -118,6 +260,10 @@ impl NadirView {
                 .step(0.1)
                 .default_value(0.0)
         });
+        let exp_ev_input = new_num_input("0.0", "0.0", window, cx);
+        let exp_iso_input = new_num_input("400", "400", window, cx);
+        let exp_shutter_input = new_num_input("20", "20", window, cx);
+
         let wb_kelvin_slider = cx.new(|_| {
             SliderState::new()
                 .min(2000.0)
@@ -125,6 +271,8 @@ impl NadirView {
                 .step(100.0)
                 .default_value(5000.0)
         });
+        let wb_kelvin_input = new_num_input("5000", "5000", window, cx);
+
         let focus_pos_slider = cx.new(|_| {
             SliderState::new()
                 .min(1.0)
@@ -132,6 +280,8 @@ impl NadirView {
                 .step(1.0)
                 .default_value(50.0)
         });
+        let focus_pos_input = new_num_input("50", "50", window, cx);
+
         let pic_luma_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -139,6 +289,8 @@ impl NadirView {
                 .step(1.0)
                 .default_value(50.0)
         });
+        let pic_luma_input = new_num_input("50", "50", window, cx);
+
         let pic_contrast_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -146,6 +298,8 @@ impl NadirView {
                 .step(1.0)
                 .default_value(50.0)
         });
+        let pic_contrast_input = new_num_input("50", "50", window, cx);
+
         let pic_saturation_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -153,6 +307,8 @@ impl NadirView {
                 .step(1.0)
                 .default_value(50.0)
         });
+        let pic_saturation_input = new_num_input("50", "50", window, cx);
+
         let pic_sharpness_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -160,6 +316,8 @@ impl NadirView {
                 .step(1.0)
                 .default_value(50.0)
         });
+        let pic_sharpness_input = new_num_input("50", "50", window, cx);
+
         let pic_tone_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -167,22 +325,30 @@ impl NadirView {
                 .step(1.0)
                 .default_value(50.0)
         });
+        let pic_tone_input = new_num_input("50", "50", window, cx);
 
         let mut subscriptions = Vec::new();
 
+        // Slider -> input sync + immediate command dispatch for Zoom & Roll.
         subscriptions.push(cx.subscribe_in(
             &zoom_slider,
             window,
-            |this, _, event: &SliderEvent, _, cx| match event {
-                SliderEvent::Change(_) => {
+            |this, _, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(val) => {
                     this.zoom_dragging = true;
+                    let text = format!("{:.2}", val.end());
+                    this.zoom_input
+                        .update(cx, |s, cx| s.set_value(text, window, cx));
                     cx.notify();
                 }
                 SliderEvent::Release(val) => {
                     this.zoom_dragging = false;
                     let ratio = (f64::from(val.end()) * 100.0).round() / 100.0;
+                    let clamped = ratio.clamp(ZOOM_MIN, ZOOM_MAX);
+                    this.zoom_input
+                        .update(cx, |s, cx| s.set_value(format!("{clamped:.2}"), window, cx));
                     this.backend.send_command(Command::SetZoom {
-                        ratio: ratio.clamp(1.0, 12.0),
+                        ratio: clamped,
                         speed: Some(6),
                     });
                     cx.notify();
@@ -193,42 +359,345 @@ impl NadirView {
         subscriptions.push(cx.subscribe_in(
             &roll_slider,
             window,
-            |this, _, event: &SliderEvent, _, cx| match event {
-                SliderEvent::Change(_) => {
+            |this, _, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(val) => {
                     this.roll_dragging = true;
+                    let text = format!("{:.1}", val.end());
+                    this.roll_input
+                        .update(cx, |s, cx| s.set_value(text, window, cx));
                     cx.notify();
                 }
                 SliderEvent::Release(val) => {
                     this.roll_dragging = false;
                     let angle = (f64::from(val.end()) * 10.0).round() / 10.0;
-                    this.backend.send_command(Command::SetRoll {
-                        angle: angle.clamp(-10.0, 10.0),
-                    });
+                    let clamped = angle.clamp(ROLL_BIAS_MIN, ROLL_BIAS_MAX);
+                    this.roll_input
+                        .update(cx, |s, cx| s.set_value(format!("{clamped:.1}"), window, cx));
+                    this.backend
+                        .send_command(Command::SetRoll { angle: clamped });
                     cx.notify();
                 }
             },
         ));
 
-        for slider in [
+        // Draft image sliders -> keep paired numeric boxes live-updated as user drags.
+        subscriptions.push(cx.subscribe_in(
             &exp_ev_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                let (SliderEvent::Change(v) | SliderEvent::Release(v)) = event;
+                let ev = (f64::from(v.end()) * 10.0).round() / 10.0;
+                this.exp_ev_input
+                    .update(cx, |s, cx| s.set_value(format!("{ev:.1}"), window, cx));
+                cx.notify();
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &wb_kelvin_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                let (SliderEvent::Change(v) | SliderEvent::Release(v)) = event;
+                let k = (v.end().round() as u32).clamp(2000, 10000);
+                this.wb_kelvin_input
+                    .update(cx, |s, cx| s.set_value(format!("{k}"), window, cx));
+                cx.notify();
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
             &focus_pos_slider,
-            &pic_luma_slider,
-            &pic_contrast_slider,
-            &pic_saturation_slider,
-            &pic_sharpness_slider,
-            &pic_tone_slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                let (SliderEvent::Change(v) | SliderEvent::Release(v)) = event;
+                let p = (v.end().round() as u32).clamp(1, 100);
+                this.focus_pos_input
+                    .update(cx, |s, cx| s.set_value(format!("{p}"), window, cx));
+                cx.notify();
+            },
+        ));
+
+        for (slider, input) in [
+            (&pic_luma_slider, &pic_luma_input),
+            (&pic_contrast_slider, &pic_contrast_input),
+            (&pic_saturation_slider, &pic_saturation_input),
+            (&pic_sharpness_slider, &pic_sharpness_input),
+            (&pic_tone_slider, &pic_tone_input),
         ] {
+            let input_clone = input.clone();
             subscriptions.push(cx.subscribe_in(
                 slider,
                 window,
-                |_, _, event: &SliderEvent, _, cx| {
-                    if matches!(event, SliderEvent::Change(_) | SliderEvent::Release(_)) {
+                move |_, _, event: &SliderEvent, window, cx| {
+                    let (SliderEvent::Change(v) | SliderEvent::Release(v)) = event;
+                    let val = (v.end().round() as u32).min(100);
+                    input_clone.update(cx, |s, cx| s.set_value(format!("{val}"), window, cx));
+                    cx.notify();
+                },
+            ));
+        }
+
+        // Direct numeric input Focus/Enter/Blur commit subscriptions.
+        // Only commit on Blur if the text actually changed since Focus, avoiding stale snap-backs.
+        subscriptions.push(cx.subscribe_in(
+            &zoom_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Focus => {
+                    let cur = this.zoom_input.read(cx).value().to_string();
+                    this.focus_values.insert("zoom", cur);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.commit_zoom_input(window, cx);
+                    let cur = this.zoom_input.read(cx).value().to_string();
+                    this.focus_values.insert("zoom", cur);
+                }
+                InputEvent::Blur => {
+                    let cur = this.zoom_input.read(cx).value().to_string();
+                    let changed = this
+                        .focus_values
+                        .remove("zoom")
+                        .is_none_or(|prev| prev != cur);
+                    if changed {
+                        this.commit_zoom_input(window, cx);
+                    }
+                }
+                InputEvent::Change => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &roll_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Focus => {
+                    let cur = this.roll_input.read(cx).value().to_string();
+                    this.focus_values.insert("roll", cur);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.commit_roll_input(window, cx);
+                    let cur = this.roll_input.read(cx).value().to_string();
+                    this.focus_values.insert("roll", cur);
+                }
+                InputEvent::Blur => {
+                    let cur = this.roll_input.read(cx).value().to_string();
+                    let changed = this
+                        .focus_values
+                        .remove("roll")
+                        .is_none_or(|prev| prev != cur);
+                    if changed {
+                        this.commit_roll_input(window, cx);
+                    }
+                }
+                InputEvent::Change => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &nudge_step_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Focus => {
+                    let cur = this.nudge_step_input.read(cx).value().to_string();
+                    this.focus_values.insert("nudge_step", cur);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.commit_nudge_step_input(window, cx);
+                    let cur = this.nudge_step_input.read(cx).value().to_string();
+                    this.focus_values.insert("nudge_step", cur);
+                }
+                InputEvent::Blur => {
+                    let cur = this.nudge_step_input.read(cx).value().to_string();
+                    let changed = this
+                        .focus_values
+                        .remove("nudge_step")
+                        .is_none_or(|prev| prev != cur);
+                    if changed {
+                        this.commit_nudge_step_input(window, cx);
+                    }
+                }
+                InputEvent::Change => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &pan_target_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                match ev {
+                    InputEvent::Change => {
+                        if this
+                            .pan_target_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                        {
+                            this.pan_tilt_dirty = true;
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.commit_pan_tilt_inputs(window, cx);
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &tilt_target_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                match ev {
+                    InputEvent::Change => {
+                        if this
+                            .tilt_target_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                        {
+                            this.pan_tilt_dirty = true;
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.commit_pan_tilt_inputs(window, cx);
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &speed_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Focus => {
+                    let cur = this.speed_input.read(cx).value().to_string();
+                    this.focus_values.insert("speed", cur);
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.commit_speed_input(window, cx);
+                    let cur = this.speed_input.read(cx).value().to_string();
+                    this.focus_values.insert("speed", cur);
+                }
+                InputEvent::Blur => {
+                    let cur = this.speed_input.read(cx).value().to_string();
+                    let changed = this
+                        .focus_values
+                        .remove("speed")
+                        .is_none_or(|prev| prev != cur);
+                    if changed {
+                        this.commit_speed_input(window, cx);
+                    }
+                }
+                InputEvent::Change => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &exp_ev_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = this.exp_ev_input.read(cx).value().to_string();
+                    let cur = f64::from(this.exp_ev_slider.read(cx).value().end());
+                    let next = parse_clamped_f64(&raw, -3.0, 3.0).unwrap_or(cur);
+                    let rounded = (next * 10.0).round() / 10.0;
+                    this.exp_ev_slider
+                        .update(cx, |s, cx| s.set_value(rounded as f32, window, cx));
+                    this.exp_ev_input
+                        .update(cx, |s, cx| s.set_value(format!("{rounded:.1}"), window, cx));
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &exp_iso_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = this.exp_iso_input.read(cx).value().to_string();
+                    let next = parse_clamped_u32(&raw, 100, 6400).unwrap_or(this.exp_iso);
+                    this.exp_iso = next;
+                    this.exp_iso_input
+                        .update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &exp_shutter_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = this.exp_shutter_input.read(cx).value().to_string();
+                    let next = parse_clamped_u32(&raw, 9, 34).unwrap_or(this.exp_shutter);
+                    this.exp_shutter = next;
+                    this.exp_shutter_input
+                        .update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &wb_kelvin_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = this.wb_kelvin_input.read(cx).value().to_string();
+                    let cur = this.wb_kelvin_slider.read(cx).value().end().round() as u32;
+                    let next = parse_clamped_u32(&raw, 2000, 10000).unwrap_or(cur);
+                    this.wb_kelvin_slider
+                        .update(cx, |s, cx| s.set_value(next as f32, window, cx));
+                    this.wb_kelvin_input
+                        .update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &focus_pos_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let raw = this.focus_pos_input.read(cx).value().to_string();
+                    let cur = this.focus_pos_slider.read(cx).value().end().round() as u32;
+                    let next = parse_clamped_u32(&raw, 1, 100).unwrap_or(cur);
+                    this.focus_pos_slider
+                        .update(cx, |s, cx| s.set_value(next as f32, window, cx));
+                    this.focus_pos_input
+                        .update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
+                    cx.notify();
+                }
+            },
+        ));
+
+        for (input, slider) in [
+            (&pic_luma_input, &pic_luma_slider),
+            (&pic_contrast_input, &pic_contrast_slider),
+            (&pic_saturation_input, &pic_saturation_slider),
+            (&pic_sharpness_input, &pic_sharpness_slider),
+            (&pic_tone_input, &pic_tone_slider),
+        ] {
+            let input_clone = input.clone();
+            let slider_clone = slider.clone();
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |_, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        let raw = input_clone.read(cx).value().to_string();
+                        let cur = slider_clone.read(cx).value().end().round() as u32;
+                        let next = parse_clamped_u32(&raw, 0, 100).unwrap_or(cur);
+                        slider_clone.update(cx, |s, cx| s.set_value(next as f32, window, cx));
+                        input_clone.update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
                         cx.notify();
                     }
                 },
             ));
         }
+
+        // Pressing Enter in the shot name box saves the shot immediately.
+        subscriptions.push(cx.subscribe_in(
+            &shot_name_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_new_shot(window, cx);
+                }
+            },
+        ));
 
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
@@ -238,12 +707,20 @@ impl NadirView {
             }
         }));
 
-        // Poll backend watch snapshot periodically on the UI thread to keep GPUI reactive.
+        // Adaptive UI polling: ~60 fps while inline preview is streaming, 120 ms when idle/popped out.
         let poll_task = cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
+                let fast = this
+                    .read_with(cx, |view, _| {
+                        view.preview_visible && !view.preview_popped.load(Ordering::Acquire)
+                    })
+                    .unwrap_or(false);
+                let interval = if fast {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(120)
+                };
+                cx.background_executor().timer(interval).await;
                 let alive = this
                     .update_in(cx, |view, window, cx| {
                         view.sync_from_backend(window, cx);
@@ -255,20 +732,48 @@ impl NadirView {
             }
         });
 
+        let last_preview_seq = preview_snapshot.frame_seq;
+
         Self {
             backend,
+            preview,
             snapshot,
-            joystick,
+            preview_snapshot,
+            rendered_preview_frame: None,
+            last_preview_seq,
+            active_theme,
+            focus_values: HashMap::new(),
+            pan_tilt_dirty: false,
+            menu_open: false,
+            camera_bar_open: false,
+            preview_visible: false,
+            preview_popped: Arc::new(AtomicBool::new(false)),
+            preview_dock_requested: Arc::new(AtomicBool::new(false)),
+            popout_window: None,
+            shot_filter: ShotFilter::ActiveCamera,
+            link_all_on_save: false,
             ip_input,
+            new_cam_name_input,
+            new_cam_ip_input,
+            editing_cam_id: None,
+            edit_cam_name_input,
+            edit_cam_ip_input,
             shot_name_input,
             rename_input,
             renaming_shot_id: None,
             include_image_on_save: false,
             confirm_boot_home: false,
             confirm_sleep: false,
+            joystick,
             nudge_step_deg: 1.0,
+            nudge_step_input,
+            pan_target_input,
+            tilt_target_input,
+            speed_input,
             zoom_slider,
+            zoom_input,
             roll_slider,
+            roll_input,
             zoom_dragging: false,
             roll_dragging: false,
             zoom_hold_dir: None,
@@ -276,19 +781,29 @@ impl NadirView {
             exp_auto: true,
             exp_mode: 0,
             exp_ev_slider,
+            exp_ev_input,
             exp_iso: 400,
+            exp_iso_input,
             exp_shutter: 20,
+            exp_shutter_input,
             wb_auto: true,
             wb_kelvin_slider,
+            wb_kelvin_input,
             focus_mode: "afs".to_owned(),
             focus_auto_region: "global".to_owned(),
             focus_pos_slider,
+            focus_pos_input,
             pic_mode: 0,
             pic_luma_slider,
+            pic_luma_input,
             pic_contrast_slider,
+            pic_contrast_input,
             pic_saturation_slider,
+            pic_saturation_input,
             pic_sharpness_slider,
+            pic_sharpness_input,
             pic_tone_slider,
+            pic_tone_input,
             img_mirror: false,
             img_anti_flicker: AntiFlickerMode::Off,
             img_hdr: false,
@@ -298,47 +813,378 @@ impl NadirView {
         }
     }
 
-    fn sync_from_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.backend.snapshot();
-        if next == self.snapshot {
+    fn set_theme_mode(&mut self, theme: AppTheme, cx: &mut Context<Self>) {
+        if self.active_theme != theme {
+            self.active_theme = theme;
+            apply_nadir_theme(theme, cx);
+            self.backend.set_theme(theme);
+            cx.notify();
+        }
+    }
+
+    fn commit_zoom_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.zoom_input.read(cx).value().to_string();
+        let fallback = f64::from(self.zoom_slider.read(cx).value().end());
+        if let Some(parsed) = parse_clamped_f64(&raw, ZOOM_MIN, ZOOM_MAX) {
+            let rounded = (parsed * 100.0).round() / 100.0;
+            self.zoom_slider
+                .update(cx, |s, cx| s.set_value(rounded as f32, window, cx));
+            self.zoom_input
+                .update(cx, |s, cx| s.set_value(format!("{rounded:.2}"), window, cx));
+            self.backend.send_command(Command::SetZoom {
+                ratio: rounded,
+                speed: Some(6),
+            });
+        } else {
+            self.zoom_input.update(cx, |s, cx| {
+                s.set_value(format!("{fallback:.2}"), window, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    fn commit_roll_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.roll_input.read(cx).value().to_string();
+        let fallback = f64::from(self.roll_slider.read(cx).value().end());
+        if let Some(parsed) = parse_clamped_f64(&raw, ROLL_BIAS_MIN, ROLL_BIAS_MAX) {
+            let rounded = (parsed * 10.0).round() / 10.0;
+            self.roll_slider
+                .update(cx, |s, cx| s.set_value(rounded as f32, window, cx));
+            self.roll_input
+                .update(cx, |s, cx| s.set_value(format!("{rounded:.1}"), window, cx));
+            self.backend
+                .send_command(Command::SetRoll { angle: rounded });
+        } else {
+            self.roll_input.update(cx, |s, cx| {
+                s.set_value(format!("{fallback:.1}"), window, cx)
+            });
+        }
+        cx.notify();
+    }
+
+    fn commit_nudge_step_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.nudge_step_input.read(cx).value().to_string();
+        if let Some(parsed) = parse_clamped_f64(&raw, 0.1, 90.0) {
+            let rounded = (parsed * 100.0).round() / 100.0;
+            self.nudge_step_deg = rounded;
+            self.nudge_step_input
+                .update(cx, |s, cx| s.set_value(format!("{rounded}"), window, cx));
+        } else {
+            let cur = self.nudge_step_deg;
+            self.nudge_step_input
+                .update(cx, |s, cx| s.set_value(format!("{cur}"), window, cx));
+        }
+        cx.notify();
+    }
+
+    fn commit_pan_tilt_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pan_raw = self.pan_target_input.read(cx).value().to_string();
+        let tilt_raw = self.tilt_target_input.read(cx).value().to_string();
+        let cur_pan = self.snapshot.status.pan_deg.unwrap_or(0.0);
+        let cur_tilt = self.snapshot.status.tilt_deg.unwrap_or(0.0);
+
+        let pan = parse_clamped_f64(&pan_raw, -PAN_LIMIT_DEG, PAN_LIMIT_DEG).unwrap_or(cur_pan);
+        let tilt =
+            parse_clamped_f64(&tilt_raw, -TILT_LIMIT_DEG, TILT_LIMIT_DEG).unwrap_or(cur_tilt);
+        let pan = (pan * 100.0).round() / 100.0;
+        let tilt = (tilt * 100.0).round() / 100.0;
+
+        self.pan_tilt_dirty = false;
+        self.pan_target_input
+            .update(cx, |s, cx| s.set_value(format!("{pan:.1}"), window, cx));
+        self.tilt_target_input
+            .update(cx, |s, cx| s.set_value(format!("{tilt:.1}"), window, cx));
+
+        self.backend.send_command(Command::SetPanTilt {
+            pan_deg: pan,
+            tilt_deg: tilt,
+            speed: None,
+        });
+        cx.notify();
+    }
+
+    fn commit_speed_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = &self.snapshot.config;
+        let raw = self.speed_input.read(cx).value().to_string();
+        let next = parse_clamped_u32(&raw, 1, 24).unwrap_or(u32::from(cfg.default_speed)) as u8;
+        self.speed_input
+            .update(cx, |s, cx| s.set_value(format!("{next}"), window, cx));
+        self.backend.update_motion_config(
+            next,
+            cfg.inverted_mount,
+            cfg.singularity_arc_enabled,
+            cfg.roll_encoder_trim_enabled,
+        );
+        cx.notify();
+    }
+
+    fn save_new_shot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.shot_name_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
             return;
         }
-        self.joystick.update(cx, |stick, cx| {
-            stick.set_axis_lock(next.status.axis_lock, cx)
-        });
-
-        if !self.zoom_dragging
-            && let Some(z) = next.status.zoom
-            && (f64::from(self.zoom_slider.read(cx).value().end()) - z).abs() > 0.02
-        {
-            self.zoom_slider
-                .update(cx, |s, cx| s.set_value(z as f32, window, cx));
+        let link_all = self.link_all_on_save && self.snapshot.cameras.len() > 1;
+        if link_all {
+            self.backend
+                .save_linked_shot(name, self.include_image_on_save, true);
+        } else {
+            self.backend.send_command(Command::SaveShot {
+                name,
+                include_image_settings: self.include_image_on_save,
+            });
         }
-        if !self.roll_dragging
-            && let Some(rb) = next.status.roll_bias
-            && (f64::from(self.roll_slider.read(cx).value().end()) - rb).abs() > 0.05
-        {
-            self.roll_slider
-                .update(cx, |s, cx| s.set_value(rb as f32, window, cx));
-        }
-
-        if next.status.image != self.last_hydrated_image {
-            if let Some(img) = &next.status.image {
-                self.hydrate_image_draft(img, window, cx);
-            }
-            self.last_hydrated_image = next.status.image.clone();
-        }
-        if !next.status.connected {
-            self.confirm_sleep = false;
-        }
-
-        self.snapshot = next;
+        self.shot_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
+    }
+
+    fn preferred_preview_for_active(&self) -> (Option<String>, Option<(u32, u32)>) {
+        if let Some(cam) = self
+            .snapshot
+            .cameras
+            .iter()
+            .find(|c| c.id == self.snapshot.active_camera_id)
+        {
+            (
+                cam.preview_device
+                    .clone()
+                    .or_else(|| self.preview_snapshot.selected_device.clone()),
+                cam.preview_resolution
+                    .or(self.preview_snapshot.target_resolution),
+            )
+        } else {
+            (
+                self.preview_snapshot.selected_device.clone(),
+                self.preview_snapshot.target_resolution,
+            )
+        }
+    }
+
+    fn start_preview_with(&mut self, device: Option<String>, res: Option<(u32, u32)>) {
+        self.backend
+            .set_preview_prefs(self.snapshot.active_camera_id, device.clone(), res);
+        self.preview.start(device, res);
+    }
+
+    fn toggle_inline_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_popped.load(Ordering::Acquire) {
+            // Focus existing pop-out window or dock back.
+            self.preview_visible = true;
+            if let Some(handle) = self.popout_window.take() {
+                let _ = cx.update_window(handle, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            self.preview_popped.store(false, Ordering::Release);
+            cx.notify();
+            return;
+        }
+        if self.preview_visible {
+            self.preview_visible = false;
+            self.preview.stop();
+        } else {
+            self.preview_visible = true;
+            let (dev, res) = self.preferred_preview_for_active();
+            self.preview.start(dev, res);
+        }
+        cx.notify();
+    }
+
+    fn open_popout_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_popped.load(Ordering::Acquire)
+            && let Some(handle) = self.popout_window
+        {
+            let _ = cx.update_window(handle, |_, window, _| {
+                window.activate_window();
+            });
+            return;
+        }
+
+        if !self.preview_snapshot.running {
+            let (dev, res) = self.preferred_preview_for_active();
+            self.preview.start(dev, res);
+        }
+
+        self.preview_visible = false;
+        self.preview_popped.store(true, Ordering::Release);
+        self.preview_dock_requested.store(false, Ordering::Release);
+
+        let preview = self.preview.clone();
+        let backend = self.backend.clone();
+        let popped_flag = Arc::clone(&self.preview_popped);
+        let dock_flag = Arc::clone(&self.preview_dock_requested);
+
+        let bounds = Bounds::centered(
+            None,
+            Size {
+                width: px(960.0),
+                height: px(600.0),
+            },
+            cx,
+        );
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(Size {
+                width: px(480.0),
+                height: px(320.0),
+            }),
+            titlebar: Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.0), px(14.0))),
+            }),
+            ..TitleBar::window_options()
+        };
+
+        match gpui_kit::open_window(options, cx, move |window, cx| {
+            window.set_window_title("Nadir — Live Camera Preview");
+            cx.new(|cx| {
+                PreviewWindowView::new(preview, backend, popped_flag, dock_flag, window, cx)
+            })
+        }) {
+            Ok((handle, _)) => {
+                self.popout_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::error!("failed to open pop-out preview window: {err}");
+                self.preview_popped.store(false, Ordering::Release);
+                self.preview_visible = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn sync_from_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut changed = false;
+
+        // Reconcile pop-out window docking / closing and release retired GPU textures.
+        let is_popped = self.preview_popped.load(Ordering::Acquire);
+        if !is_popped && self.popout_window.is_some() {
+            self.popout_window = None;
+            if self.preview_dock_requested.swap(false, Ordering::AcqRel) {
+                self.preview_visible = true;
+            } else {
+                // User closed the pop-out window directly: stop stream so camera LED turns off.
+                self.preview.stop();
+            }
+            changed = true;
+        }
+
+        if self.preview_visible && !is_popped {
+            let next_prev = self.preview.snapshot();
+            if next_prev.frame_seq != self.last_preview_seq
+                || next_prev.running != self.preview_snapshot.running
+                || next_prev.selected_device != self.preview_snapshot.selected_device
+                || next_prev.target_resolution != self.preview_snapshot.target_resolution
+                || next_prev.error != self.preview_snapshot.error
+                || next_prev.devices != self.preview_snapshot.devices
+            {
+                if let Some(old) = self.rendered_preview_frame.take() {
+                    let same = next_prev
+                        .latest_frame
+                        .as_ref()
+                        .is_some_and(|new_img| Arc::ptr_eq(&old, new_img));
+                    if !same {
+                        cx.drop_image(old, Some(window));
+                    }
+                }
+                self.rendered_preview_frame = next_prev.latest_frame.clone();
+                self.last_preview_seq = next_prev.frame_seq;
+                self.preview_snapshot = next_prev;
+                changed = true;
+            }
+        } else if let Some(old) = self.rendered_preview_frame.take() {
+            cx.drop_image(old, Some(window));
+        }
+
+        let next = self.backend.snapshot();
+        if next != self.snapshot {
+            let camera_switched = next.active_camera_id != self.snapshot.active_camera_id;
+            if camera_switched {
+                let ip_str = next.camera_ip.map(|ip| ip.to_string()).unwrap_or_default();
+                self.ip_input
+                    .update(cx, |s, cx| s.set_value(ip_str, window, cx));
+                self.last_hydrated_image = None;
+                self.confirm_sleep = false;
+                self.pan_tilt_dirty = false;
+                self.focus_values.clear();
+            }
+
+            if next.config.theme != self.active_theme {
+                self.active_theme = next.config.theme;
+                apply_nadir_theme(self.active_theme, cx);
+            }
+
+            self.joystick.update(cx, |stick, cx| {
+                stick.set_axis_lock(next.status.axis_lock, cx)
+            });
+
+            if !self.pan_tilt_dirty {
+                if let Some(pan) = next.status.pan_deg {
+                    sync_input_if_unfocused(
+                        &self.pan_target_input,
+                        format!("{pan:.1}"),
+                        window,
+                        cx,
+                    );
+                }
+                if let Some(tilt) = next.status.tilt_deg {
+                    sync_input_if_unfocused(
+                        &self.tilt_target_input,
+                        format!("{tilt:.1}"),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            sync_input_if_unfocused(
+                &self.speed_input,
+                format!("{}", next.config.default_speed),
+                window,
+                cx,
+            );
+
+            if !self.zoom_dragging
+                && let Some(z) = next.status.zoom
+            {
+                if (f64::from(self.zoom_slider.read(cx).value().end()) - z).abs() > 0.02 {
+                    self.zoom_slider
+                        .update(cx, |s, cx| s.set_value(z as f32, window, cx));
+                }
+                sync_input_if_unfocused(&self.zoom_input, format!("{z:.2}"), window, cx);
+            }
+            if !self.roll_dragging
+                && let Some(rb) = next.status.roll_bias
+            {
+                if (f64::from(self.roll_slider.read(cx).value().end()) - rb).abs() > 0.05 {
+                    self.roll_slider
+                        .update(cx, |s, cx| s.set_value(rb as f32, window, cx));
+                }
+                sync_input_if_unfocused(&self.roll_input, format!("{rb:.1}"), window, cx);
+            }
+
+            if next.status.image != self.last_hydrated_image {
+                if let Some(img) = &next.status.image {
+                    self.hydrate_image_draft(img, window, cx);
+                }
+                self.last_hydrated_image = next.status.image.clone();
+            }
+            if !next.status.connected {
+                self.confirm_sleep = false;
+            }
+
+            self.snapshot = next;
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
     }
 
     fn hydrate_image_draft(
         &mut self,
-        img: &nadir_protocol::ImageSettings,
+        img: &ImageSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -347,11 +1193,19 @@ impl NadirView {
         self.exp_ev_slider.update(cx, |s, cx| {
             s.set_value(img.exposure.compensate as f32, window, cx)
         });
+        sync_input_if_unfocused(
+            &self.exp_ev_input,
+            format!("{:.1}", img.exposure.compensate),
+            window,
+            cx,
+        );
         if let Some(iso) = img.exposure.iso {
             self.exp_iso = iso;
+            sync_input_if_unfocused(&self.exp_iso_input, format!("{iso}"), window, cx);
         }
         if let Some(sh) = img.exposure.shutter_value {
             self.exp_shutter = sh;
+            sync_input_if_unfocused(&self.exp_shutter_input, format!("{sh}"), window, cx);
         }
 
         self.wb_auto = img.balance.mode == 0;
@@ -359,6 +1213,12 @@ impl NadirView {
             self.wb_kelvin_slider.update(cx, |s, cx| {
                 s.set_value(img.balance.color as f32, window, cx)
             });
+            sync_input_if_unfocused(
+                &self.wb_kelvin_input,
+                format!("{}", img.balance.color),
+                window,
+                cx,
+            );
         }
 
         self.focus_mode = img.focus.focus_mode.clone();
@@ -368,23 +1228,37 @@ impl NadirView {
             img.focus.auto_focus_mode.clone()
         };
         if img.focus.focus_position >= 1 {
-            self.focus_pos_slider.update(cx, |s, cx| {
-                s.set_value(img.focus.focus_position.min(100) as f32, window, cx)
-            });
+            let pos = img.focus.focus_position.min(100);
+            self.focus_pos_slider
+                .update(cx, |s, cx| s.set_value(pos as f32, window, cx));
+            sync_input_if_unfocused(&self.focus_pos_input, format!("{pos}"), window, cx);
         }
 
         if let Some(pic) = &img.picture {
             self.pic_mode = pic.mode;
-            self.pic_luma_slider
-                .update(cx, |s, cx| s.set_value(pic.luma as f32, window, cx));
-            self.pic_contrast_slider
-                .update(cx, |s, cx| s.set_value(pic.contrast as f32, window, cx));
-            self.pic_saturation_slider
-                .update(cx, |s, cx| s.set_value(pic.saturation as f32, window, cx));
-            self.pic_sharpness_slider
-                .update(cx, |s, cx| s.set_value(pic.sharpness as f32, window, cx));
-            self.pic_tone_slider
-                .update(cx, |s, cx| s.set_value(pic.tone as f32, window, cx));
+            for (val, slider, input) in [
+                (pic.luma, &self.pic_luma_slider, &self.pic_luma_input),
+                (
+                    pic.contrast,
+                    &self.pic_contrast_slider,
+                    &self.pic_contrast_input,
+                ),
+                (
+                    pic.saturation,
+                    &self.pic_saturation_slider,
+                    &self.pic_saturation_input,
+                ),
+                (
+                    pic.sharpness,
+                    &self.pic_sharpness_slider,
+                    &self.pic_sharpness_input,
+                ),
+                (pic.tone, &self.pic_tone_slider, &self.pic_tone_input),
+            ] {
+                let v = val.min(100);
+                slider.update(cx, |s, cx| s.set_value(v as f32, window, cx));
+                sync_input_if_unfocused(input, format!("{v}"), window, cx);
+            }
         }
         if let Some(m) = img.mirror {
             self.img_mirror = m;
@@ -500,86 +1374,61 @@ impl NadirView {
         });
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn camera_label_by_id(&self, id: Uuid) -> String {
+        self.snapshot
+            .cameras
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Camera".to_owned())
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let st = &self.snapshot.status;
-        let (dot_color, status_text) = match st.power_state {
+        let active_cam = self
+            .snapshot
+            .cameras
+            .iter()
+            .find(|c| c.id == self.snapshot.active_camera_id);
+
+        let (dot_color, cam_label) = match st.power_state {
             PowerState::Awake if st.connected => (
                 rgb(0x22c55e),
-                st.camera_name
-                    .clone()
+                active_cam
+                    .map(|c| c.name.clone())
+                    .or_else(|| st.camera_name.clone())
                     .unwrap_or_else(|| "Connected".to_owned()),
             ),
-            PowerState::Hibernating => (rgb(0xf59e0b), "Hibernating".to_owned()),
-            _ => (rgb(0x64748b), "Disconnected".to_owned()),
+            PowerState::Hibernating => (
+                rgb(0xf59e0b),
+                format!(
+                    "{} (Sleep)",
+                    active_cam.map(|c| c.name.as_str()).unwrap_or("Camera")
+                ),
+            ),
+            _ => (
+                rgb(0x64748b),
+                format!(
+                    "{} (Offline)",
+                    active_cam.map(|c| c.name.as_str()).unwrap_or("Camera")
+                ),
+            ),
         };
-
-        let ws_badge = format!(
-            "WS 127.0.0.1:{} ({} client{})",
-            self.snapshot.api_addr.port(),
-            self.snapshot.ws_clients,
-            if self.snapshot.ws_clients == 1 {
-                ""
-            } else {
-                "s"
-            }
-        );
-
-        let gp = &self.snapshot.gamepad;
-        let gp_pill = gp.active_name.as_ref().map(|name| {
-            let dot = if gp.enabled {
-                rgb(0x22c55e)
-            } else {
-                rgb(0xf59e0b)
-            };
-            let label = if gp.enabled {
-                format!("Pad: {name}")
-            } else {
-                format!("Pad: {name} (Off)")
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .bg(theme.background)
-                .border_1()
-                .border_color(theme.border)
-                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(label),
-                )
-        });
 
         let is_hibernating = st.power_state == PowerState::Hibernating;
         let is_connected = st.connected;
+        let is_popped = self.preview_popped.load(Ordering::Acquire);
+        let preview_active = self.preview_visible || is_popped;
 
-        let power_control = if is_hibernating {
-            div().child(
-                Button::new("wake")
-                    .small()
-                    .primary()
-                    .label("Wake")
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.backend.send_command(Command::Wake {
-                            wait_for_unstow: true,
-                            recall_boot_shot: this.snapshot.boot_shot_id.is_some(),
-                        });
-                    })),
-            )
-        } else if is_connected && self.confirm_sleep {
+        let power_control = if is_connected && self.confirm_sleep {
             div()
                 .flex()
                 .items_center()
                 .gap_1()
                 .child(
                     Button::new("sleep-confirm")
-                        .small()
+                        .xsmall()
                         .label("Confirm Sleep")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.confirm_sleep = false;
@@ -589,7 +1438,7 @@ impl NadirView {
                 )
                 .child(
                     Button::new("sleep-cancel")
-                        .small()
+                        .xsmall()
                         .ghost()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -600,7 +1449,8 @@ impl NadirView {
         } else if is_connected {
             div().child(
                 Button::new("sleep")
-                    .small()
+                    .xsmall()
+                    .ghost()
                     .label("Sleep")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.confirm_sleep = true;
@@ -608,108 +1458,329 @@ impl NadirView {
                     })),
             )
         } else {
-            div()
+            // Always show Wake when disconnected/hibernating (never hide behind network reachability);
+            // clicking it while unreachable surfaces a clear network/permission warning banner.
+            let mut wake_btn = Button::new("wake")
+                .xsmall()
+                .label("Wake")
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.backend.send_command(Command::Wake {
+                        wait_for_unstow: true,
+                        recall_boot_shot: this.snapshot.boot_shot_id.is_some(),
+                    });
+                }));
+            wake_btn = if is_hibernating {
+                wake_btn.primary()
+            } else {
+                wake_btn.ghost()
+            };
+            div().child(wake_btn)
         };
 
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
-            .gap_3()
+        let cam_count_tag = if self.snapshot.cameras.len() > 1 {
+            Some(
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .bg(theme.muted)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{}", self.snapshot.cameras.len())),
+            )
+        } else {
+            None
+        };
+
+        let mut preview_btn = Button::new("toggle-preview")
+            .xsmall()
+            .icon(Icon::new(if preview_active {
+                IconName::Video
+            } else {
+                IconName::VideoOff
+            }))
+            .label(if is_popped {
+                "Dock Preview"
+            } else if self.preview_visible {
+                "Preview On"
+            } else {
+                "Preview"
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_inline_preview(cx);
+            }));
+        if preview_active {
+            preview_btn = preview_btn.primary();
+        }
+
+        TitleBar::new()
+            .h(px(UNIFIED_TITLE_BAR_HEIGHT_PX))
+            .bg(theme.title_bar)
+            .border_color(theme.title_bar_border)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .child(div().text_base().font_semibold().child("Nadir"))
+                    .justify_between()
+                    .w_full()
+                    .pr_3()
+                    .gap_2()
+                    // Left group inline with traffic lights
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child({
+                                let mut b = Button::new("hamburger-menu")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::Menu))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.menu_open = !this.menu_open;
+                                        if this.menu_open {
+                                            this.camera_bar_open = false;
+                                        }
+                                        cx.notify();
+                                    }));
+                                if self.menu_open {
+                                    b = b.primary();
+                                }
+                                b
+                            })
+                            .child(div().text_sm().font_semibold().child("Nadir"))
+                            .child(
+                                div()
+                                    .id("camera-switcher-trigger")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(if self.camera_bar_open {
+                                        theme.accent
+                                    } else {
+                                        theme.secondary
+                                    })
+                                    .border_1()
+                                    .border_color(if self.camera_bar_open {
+                                        theme.primary
+                                    } else {
+                                        theme.border
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.camera_bar_open = !this.camera_bar_open;
+                                        if this.camera_bar_open {
+                                            this.menu_open = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
+                                    .child(div().text_xs().child(cam_label))
+                                    .children(cam_count_tag)
+                                    .child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground),
+                                    ),
+                            ),
+                    )
+                    // Right group
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(theme.background)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot_color))
-                            .child(div().text_xs().child(status_text)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(ws_badge),
-                    )
-                    .children(gp_pill)
-                    .child(power_control),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(175.0)).child(Input::new(&self.ip_input).small()))
-                    .child(if is_connected {
-                        Button::new("disconnect")
-                            .small()
-                            .label("Disconnect")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.backend.disconnect_camera();
-                            }))
-                    } else {
-                        Button::new("connect")
-                            .small()
-                            .primary()
-                            .label("Connect")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let raw = this.ip_input.read(cx).value().trim().to_owned();
-                                match raw.parse::<IpAddr>() {
-                                    Ok(ip) => this.backend.connect_camera(ip),
-                                    Err(_) => {
-                                        this.snapshot.banner =
-                                            Some(crate::backend::BannerMessage {
-                                                seq: 0,
-                                                is_error: true,
-                                                text: format!("Invalid camera IP address: {raw:?}"),
-                                            });
-                                        cx.notify();
-                                    }
-                                }
-                            }))
-                    })
-                    .child(
-                        Button::new("refresh")
-                            .small()
-                            .label("Refresh")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.backend.refresh_now();
-                            })),
-                    )
-                    .child(
-                        Button::new("emergency-stop")
-                            .small()
-                            .danger()
-                            .label("STOP")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.backend.send_command(Command::Stop);
-                            })),
+                            .child(preview_btn)
+                            .child(
+                                Button::new("popout-preview")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::ExternalLink))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_popout_preview(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("quick-theme-toggle")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(match self.active_theme {
+                                        AppTheme::Dark => IconName::Sun,
+                                        AppTheme::Light => IconName::Moon,
+                                    }))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = match this.active_theme {
+                                            AppTheme::Dark => AppTheme::Light,
+                                            AppTheme::Light => AppTheme::Dark,
+                                        };
+                                        this.set_theme_mode(next, cx);
+                                    })),
+                            )
+                            .child(power_control)
+                            .child(
+                                Button::new("emergency-stop")
+                                    .xsmall()
+                                    .danger()
+                                    .label("STOP")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.backend.send_command(Command::Stop);
+                                    })),
+                            ),
                     ),
             )
     }
 
+    fn render_camera_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.camera_bar_open {
+            return None;
+        }
+        let theme = cx.theme();
+        let is_connected = self.snapshot.status.connected;
+
+        let mut cam_pills = div().flex().flex_wrap().items_center().gap_1p5();
+        for cam in &self.snapshot.cameras {
+            let cam_id = cam.id;
+            let active = cam_id == self.snapshot.active_camera_id;
+            let dot = match cam.power_state {
+                PowerState::Awake if cam.connected => rgb(0x22c55e),
+                PowerState::Hibernating => rgb(0xf59e0b),
+                _ => rgb(0x64748b),
+            };
+            let ip_text = cam
+                .ip
+                .map(|ip| format!(" ({ip})"))
+                .unwrap_or_else(|| " (no IP)".to_owned());
+            cam_pills = cam_pills.child(
+                div()
+                    .id(SharedString::from(format!("switch-cam-{cam_id}")))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.accent
+                    } else {
+                        theme.background
+                    })
+                    .border_1()
+                    .border_color(if active { theme.primary } else { theme.border })
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.backend.select_camera(cam_id);
+                    }))
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot))
+                    .child(div().text_xs().font_semibold().child(cam.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(ip_text),
+                    ),
+            );
+        }
+
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .bg(theme.secondary)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(cam_pills)
+                        .child(
+                            Button::new("open-cam-manager")
+                                .xsmall()
+                                .ghost()
+                                .icon(Icon::new(IconName::Plus))
+                                .label("Manage")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.camera_bar_open = false;
+                                    this.menu_open = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .w(px(165.0))
+                                .child(Input::new(&self.ip_input).xsmall()),
+                        )
+                        .child(if is_connected {
+                            Button::new("disconnect")
+                                .xsmall()
+                                .label("Disconnect")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.backend.disconnect_camera();
+                                }))
+                        } else {
+                            Button::new("connect")
+                                .xsmall()
+                                .primary()
+                                .label("Connect")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let raw = this.ip_input.read(cx).value().trim().to_owned();
+                                    match raw.parse::<IpAddr>() {
+                                        Ok(ip) => this.backend.connect_camera(ip),
+                                        Err(_) => {
+                                            this.snapshot.banner =
+                                                Some(crate::backend::BannerMessage {
+                                                    seq: 0,
+                                                    is_error: true,
+                                                    text: format!(
+                                                        "Invalid camera IP address: {raw:?}"
+                                                    ),
+                                                });
+                                            cx.notify();
+                                        }
+                                    }
+                                }))
+                        })
+                        .child(
+                            Button::new("refresh")
+                                .xsmall()
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .label("Refresh")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.backend.refresh_now();
+                                })),
+                        ),
+                ),
+        )
+    }
+
     fn render_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let banner = self.snapshot.banner.as_ref()?;
+        let is_dark = cx.theme().is_dark();
         let (bg, border, text_col) = if banner.is_error {
-            (rgba(0xef444424), rgb(0xef4444), rgb(0xfecaca))
-        } else {
+            if is_dark {
+                (rgba(0xef444424), rgb(0xef4444), rgb(0xfecaca))
+            } else {
+                (rgba(0xef44441a), rgb(0xdc2626), rgb(0x991b1b))
+            }
+        } else if is_dark {
             (rgba(0x38bdf820), rgb(0x38bdf8), rgb(0xbae6fd))
+        } else {
+            (rgba(0x0284c716), rgb(0x0284c7), rgb(0x075985))
         };
         let text = banner.text.clone();
         Some(
@@ -727,9 +1798,746 @@ impl NadirView {
                     Button::new("dismiss-banner")
                         .xsmall()
                         .ghost()
-                        .label("✕")
+                        .icon(Icon::new(IconName::X))
                         .on_click(cx.listener(|this, _, _, _| {
                             this.backend.clear_banner();
+                        })),
+                ),
+        )
+    }
+
+    fn render_hamburger_drawer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.menu_open {
+            return None;
+        }
+        let theme = cx.theme();
+        let cfg = &self.snapshot.config;
+        let gp = &self.snapshot.gamepad;
+        let speed_cfg = cfg.default_speed;
+        let inverted_cfg = cfg.inverted_mount;
+        let arc_cfg = cfg.singularity_arc_enabled;
+        let trim_cfg = cfg.roll_encoder_trim_enabled;
+        let can_remove = self.snapshot.cameras.len() > 1;
+
+        let mut cameras_list = div().flex().flex_col().gap_1p5();
+        for cam in &self.snapshot.cameras {
+            let cam_id = cam.id;
+            let cam_name = cam.name.clone();
+            let cam_ip_str = cam.ip.map(|ip| ip.to_string()).unwrap_or_default();
+            let is_active = cam_id == self.snapshot.active_camera_id;
+            let is_editing = self.editing_cam_id == Some(cam_id);
+            let dot = match cam.power_state {
+                PowerState::Awake if cam.connected => rgb(0x22c55e),
+                PowerState::Hibernating => rgb(0xf59e0b),
+                _ => rgb(0x64748b),
+            };
+
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .p_2()
+                .rounded_md()
+                .bg(theme.background)
+                .border_1()
+                .border_color(if is_active {
+                    theme.primary
+                } else {
+                    theme.border
+                });
+
+            if is_editing {
+                row = row
+                    .child(Input::new(&self.edit_cam_name_input).xsmall())
+                    .child(Input::new(&self.edit_cam_ip_input).xsmall())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!("save-cam-{cam_id}")))
+                                    .xsmall()
+                                    .primary()
+                                    .label("Save")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let name = this
+                                            .edit_cam_name_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_owned();
+                                        let raw_ip = this
+                                            .edit_cam_ip_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_owned();
+                                        let parsed_ip = if raw_ip.is_empty() {
+                                            None
+                                        } else {
+                                            match raw_ip.parse::<IpAddr>() {
+                                                Ok(ip) => Some(ip),
+                                                Err(_) => {
+                                                    this.snapshot.banner =
+                                                        Some(crate::backend::BannerMessage {
+                                                            seq: 0,
+                                                            is_error: true,
+                                                            text: format!(
+                                                                "Invalid IP address: {raw_ip:?}"
+                                                            ),
+                                                        });
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
+                                        };
+                                        this.backend.update_camera(cam_id, name, parsed_ip);
+                                        this.editing_cam_id = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("cancel-cam-{cam_id}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editing_cam_id = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            } else {
+                row = row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot))
+                                    .child(div().text_xs().font_semibold().child(cam_name.clone())),
+                            )
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                if cam_ip_str.is_empty() {
+                                    "No IP".to_owned()
+                                } else {
+                                    cam_ip_str.clone()
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child({
+                                let mut b =
+                                    Button::new(SharedString::from(format!("use-cam-{cam_id}")))
+                                        .xsmall()
+                                        .label(if is_active { "Active" } else { "Select" })
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.backend.select_camera(cam_id);
+                                        }));
+                                if is_active {
+                                    b = b.primary();
+                                }
+                                b
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("edit-cam-{cam_id}")))
+                                    .xsmall()
+                                    .label("Edit")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.editing_cam_id = Some(cam_id);
+                                        let name_val = cam_name.clone();
+                                        let ip_val = cam_ip_str.clone();
+                                        this.edit_cam_name_input
+                                            .update(cx, |s, cx| s.set_value(name_val, window, cx));
+                                        this.edit_cam_ip_input
+                                            .update(cx, |s, cx| s.set_value(ip_val, window, cx));
+                                        cx.notify();
+                                    })),
+                            )
+                            .children(can_remove.then(|| {
+                                Button::new(SharedString::from(format!("rm-cam-{cam_id}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(IconName::Trash))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.backend.remove_camera(cam_id);
+                                    }))
+                            })),
+                    );
+            }
+            cameras_list = cameras_list.child(row);
+        }
+
+        let (gp_dot, gp_text) = if let Some(err) = &gp.init_error {
+            (rgb(0xf59e0b), err.clone())
+        } else if let Some(name) = &gp.active_name {
+            let extra = if gp.connected_count > 1 {
+                format!(" (+{} more)", gp.connected_count - 1)
+            } else {
+                String::new()
+            };
+            if gp.enabled {
+                (rgb(0x22c55e), format!("{name}{extra}"))
+            } else {
+                (rgb(0xf59e0b), format!("{name}{extra} — Disabled"))
+            }
+        } else {
+            (rgb(0x64748b), "No game controller connected".to_owned())
+        };
+
+        let ws_info = format!(
+            "ws://127.0.0.1:{}/ws ({} client{})",
+            self.snapshot.api_addr.port(),
+            self.snapshot.ws_clients,
+            if self.snapshot.ws_clients == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
+
+        Some(
+            div()
+                .absolute()
+                .top(px(UNIFIED_TITLE_BAR_HEIGHT_PX))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .flex_row()
+                // Drawer surface
+                .child(
+                    div()
+                        .w(px(350.0))
+                        .h_full()
+                        .bg(theme.sidebar)
+                        .border_r_1()
+                        .border_color(theme.sidebar_border)
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_2p5()
+                                .border_b_1()
+                                .border_color(theme.border)
+                                .child(div().text_sm().font_semibold().child("Application Options"))
+                                .child(
+                                    Button::new("close-drawer")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(Icon::new(IconName::X))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.menu_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("menu-drawer-scroll")
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .p_3()
+                                .gap_3()
+                                .overflow_y_scrollbar()
+                                // Appearance card
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .p_2p5()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .child("Appearance"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child({
+                                                    let mut b = Button::new("theme-dark")
+                                                        .xsmall()
+                                                        .icon(Icon::new(IconName::Moon))
+                                                        .label("Dark")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.set_theme_mode(AppTheme::Dark, cx);
+                                                        }));
+                                                    if self.active_theme == AppTheme::Dark {
+                                                        b = b.primary();
+                                                    }
+                                                    b
+                                                })
+                                                .child({
+                                                    let mut b = Button::new("theme-light")
+                                                        .xsmall()
+                                                        .icon(Icon::new(IconName::Sun))
+                                                        .label("Light")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.set_theme_mode(
+                                                                AppTheme::Light,
+                                                                cx,
+                                                            );
+                                                        }));
+                                                    if self.active_theme == AppTheme::Light {
+                                                        b = b.primary();
+                                                    }
+                                                    b
+                                                }),
+                                        ),
+                                )
+                                // Multi-camera manager card
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .p_2p5()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .child("Cameras"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!(
+                                                            "{} configured",
+                                                            self.snapshot.cameras.len()
+                                                        )),
+                                                ),
+                                        )
+                                        .child(cameras_list)
+                                        .child(
+                                            div()
+                                                .pt_2()
+                                                .border_t_1()
+                                                .border_color(theme.border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Add Camera"),
+                                                )
+                                                .child(
+                                                    Input::new(&self.new_cam_name_input).xsmall(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div().flex_1().child(
+                                                                Input::new(&self.new_cam_ip_input)
+                                                                    .xsmall(),
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            Button::new("add-camera-btn")
+                                                                .xsmall()
+                                                                .primary()
+                                                                .icon(Icon::new(IconName::Plus))
+                                                                .label("Add")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        let name = this
+                                                                            .new_cam_name_input
+                                                                            .read(cx)
+                                                                            .value()
+                                                                            .trim()
+                                                                            .to_owned();
+                                                                        let raw_ip = this
+                                                                            .new_cam_ip_input
+                                                                            .read(cx)
+                                                                            .value()
+                                                                            .trim()
+                                                                            .to_owned();
+                                                                        let ip = if raw_ip
+                                                                            .is_empty()
+                                                                        {
+                                                                            None
+                                                                        } else {
+                                                                            match raw_ip
+                                                                                .parse::<IpAddr>()
+                                                                            {
+                                                                                Ok(ip) => Some(ip),
+                                                                                Err(_) => {
+                                                                                    this.snapshot.banner = Some(crate::backend::BannerMessage {
+                                                                                        seq: 0,
+                                                                                        is_error: true,
+                                                                                        text: format!("Invalid camera IP: {raw_ip:?}"),
+                                                                                    });
+                                                                                    cx.notify();
+                                                                                    return;
+                                                                                }
+                                                                            }
+                                                                        };
+                                                                        this.backend
+                                                                            .add_camera(name, ip);
+                                                                        this.new_cam_name_input
+                                                                            .update(cx, |s, cx| {
+                                                                                s.set_value(
+                                                                                    "", window, cx,
+                                                                                )
+                                                                            });
+                                                                        this.new_cam_ip_input
+                                                                            .update(cx, |s, cx| {
+                                                                                s.set_value(
+                                                                                    "", window, cx,
+                                                                                )
+                                                                            });
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        ),
+                                )
+                                // Active camera motion preferences
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .p_2p5()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .child("Motion Preferences (Active Camera)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .child("Default Speed (1–24)"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("speed-dec")
+                                                                .xsmall()
+                                                                .label("−")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        let next = speed_cfg
+                                                                            .saturating_sub(1)
+                                                                            .max(1);
+                                                                        this.speed_input.update(
+                                                                            cx,
+                                                                            |s, cx| {
+                                                                                s.set_value(
+                                                                                    format!(
+                                                                                        "{next}"
+                                                                                    ),
+                                                                                    window,
+                                                                                    cx,
+                                                                                )
+                                                                            },
+                                                                        );
+                                                                        this.backend
+                                                                            .update_motion_config(
+                                                                                next,
+                                                                                inverted_cfg,
+                                                                                arc_cfg,
+                                                                                trim_cfg,
+                                                                            );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div().w(px(56.0)).child(
+                                                                Input::new(&self.speed_input)
+                                                                    .xsmall(),
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            Button::new("speed-inc")
+                                                                .xsmall()
+                                                                .label("+")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        let next = (speed_cfg + 1)
+                                                                            .min(24);
+                                                                        this.speed_input.update(
+                                                                            cx,
+                                                                            |s, cx| {
+                                                                                s.set_value(
+                                                                                    format!(
+                                                                                        "{next}"
+                                                                                    ),
+                                                                                    window,
+                                                                                    cx,
+                                                                                )
+                                                                            },
+                                                                        );
+                                                                        this.backend
+                                                                            .update_motion_config(
+                                                                                next,
+                                                                                inverted_cfg,
+                                                                                arc_cfg,
+                                                                                trim_cfg,
+                                                                            );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            Switch::new("cfg-inverted")
+                                                .label("Inverted / Overhead Mount")
+                                                .checked(inverted_cfg)
+                                                .on_change(cx.listener(
+                                                    move |this, v: &bool, _, _| {
+                                                        this.backend.update_motion_config(
+                                                            speed_cfg, *v, arc_cfg, trim_cfg,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Switch::new("cfg-arc")
+                                                .label("Center-Crossing Singularity Arc")
+                                                .checked(arc_cfg)
+                                                .on_change(cx.listener(
+                                                    move |this, v: &bool, _, _| {
+                                                        this.backend.update_motion_config(
+                                                            speed_cfg,
+                                                            inverted_cfg,
+                                                            *v,
+                                                            trim_cfg,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Switch::new("cfg-trim")
+                                                .label("Motor-Encoder Roll Trim")
+                                                .checked(trim_cfg)
+                                                .on_change(cx.listener(
+                                                    move |this, v: &bool, _, _| {
+                                                        this.backend.update_motion_config(
+                                                            speed_cfg,
+                                                            inverted_cfg,
+                                                            arc_cfg,
+                                                            *v,
+                                                        );
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                // Game Controller card
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .p_2p5()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .child("Game Controller"),
+                                                )
+                                                .child(
+                                                    Switch::new("gamepad-enabled")
+                                                        .label(if gp.enabled {
+                                                            "Enabled"
+                                                        } else {
+                                                            "Disabled"
+                                                        })
+                                                        .checked(gp.enabled)
+                                                        .on_change(cx.listener(
+                                                            |this, checked: &bool, _, cx| {
+                                                                this.backend
+                                                                    .set_gamepad_enabled(*checked);
+                                                                this.snapshot.gamepad.enabled =
+                                                                    *checked;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(gp_dot),
+                                                )
+                                                .child(div().text_xs().child(gp_text)),
+                                        )
+                                        .child(
+                                            Checkbox::new("gamepad-background")
+                                                .label("Allow controller input while unfocused")
+                                                .checked(gp.background_input)
+                                                .on_change(cx.listener(
+                                                    |this, checked: &bool, _, cx| {
+                                                        this.backend.set_gamepad_background_input(
+                                                            *checked,
+                                                        );
+                                                        this.snapshot.gamepad.background_input =
+                                                            *checked;
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .pt_1()
+                                                .border_t_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("L-Stick: Pan/Tilt • L1/R1: Axis Lock • L2/R2: Zoom")
+                                                .child("D-Pad: 1° Nudge • R-Stick X: Roll (R3: 0°)")
+                                                .child("A/X: Next/Prev Shot • Y: Save • B: STOP"),
+                                        ),
+                                )
+                                // Local WS API + Hardware Boot Home
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .p_2p5()
+                                        .rounded_md()
+                                        .bg(theme.secondary)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .child("Local API & Hardware"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(ws_info),
+                                        )
+                                        .child(if self.confirm_boot_home {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    Button::new("boot-home-confirm")
+                                                        .xsmall()
+                                                        .danger()
+                                                        .label("Confirm Slot 0 Boot Home")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_boot_home = false;
+                                                            this.backend.send_command(
+                                                                Command::SetBootHome {
+                                                                    slot: 0,
+                                                                    name: "Nadir Home".to_owned(),
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("boot-home-cancel")
+                                                        .xsmall()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_boot_home = false;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                        } else {
+                                            div().child(
+                                                Button::new("boot-home-ask")
+                                                    .xsmall()
+                                                    .label("Set Hardware Boot Home (Slot 0)")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirm_boot_home = true;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+                // Clickable overlay backdrop to close drawer
+                .child(
+                    div()
+                        .id("drawer-backdrop")
+                        .flex_1()
+                        .h_full()
+                        .bg(theme.overlay)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = false;
+                            cx.notify();
                         })),
                 ),
         )
@@ -740,8 +2548,31 @@ impl NadirView {
         let shots = &self.snapshot.shots;
         let active_id = self.snapshot.active_shot_id;
         let boot_id = self.snapshot.boot_shot_id;
+        let active_cam_id = self.snapshot.active_camera_id;
+        let multi_cam = self.snapshot.cameras.len() > 1;
+        let connected_cams = self.snapshot.cameras.iter().filter(|c| c.connected).count();
         let all_ids: Vec<Uuid> = shots.iter().map(|s| s.id).collect();
         let total = shots.len();
+
+        let first_cam_id = self.snapshot.cameras.first().map(|c| c.id);
+        let filtered_indices: Vec<usize> = shots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| match self.shot_filter {
+                ShotFilter::All => true,
+                ShotFilter::LinkedOnly => !s.linked_poses.is_empty(),
+                ShotFilter::ActiveCamera => {
+                    let owner_known = s
+                        .camera_id
+                        .is_some_and(|cid| self.snapshot.cameras.iter().any(|c| c.id == cid));
+                    !multi_cam
+                        || !owner_known
+                        || s.camera_id == Some(active_cam_id)
+                        || s.linked_poses.iter().any(|p| p.camera_id == active_cam_id)
+                }
+            })
+            .map(|(idx, _)| idx)
+            .collect();
 
         let mut list = div()
             .id("shots-list")
@@ -749,9 +2580,16 @@ impl NadirView {
             .flex_col()
             .gap_2()
             .flex_1()
-            .overflow_y_scroll();
+            .min_h_0()
+            .pr_2()
+            .overflow_y_scrollbar();
 
-        if shots.is_empty() {
+        if filtered_indices.is_empty() {
+            let empty_msg = if shots.is_empty() {
+                "No saved shots yet. Steer the camera and click Save."
+            } else {
+                "No shots match this filter."
+            };
             list = list.child(
                 div()
                     .p_3()
@@ -760,16 +2598,26 @@ impl NadirView {
                     .border_color(theme.border)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("No saved shots yet. Steer the camera and click Save."),
+                    .child(empty_msg),
             );
         }
 
-        for (idx, shot) in shots.iter().enumerate() {
+        for idx in filtered_indices {
+            let shot = &shots[idx];
             let shot_id = shot.id;
             let shot_name = shot.name.clone();
             let is_active = active_id == Some(shot_id);
             let is_boot = boot_id == Some(shot_id);
             let is_renaming = self.renaming_shot_id == Some(shot_id);
+            let linked_count = shot.linked_poses.len();
+            let active_is_linked_secondary = shot
+                .linked_poses
+                .iter()
+                .any(|p| p.camera_id == active_cam_id);
+            let active_is_primary = match shot.camera_id {
+                Some(cid) => cid == active_cam_id,
+                None => first_cam_id.is_none() || first_cam_id == Some(active_cam_id),
+            };
 
             let meta = format!(
                 "P {:+.1}°  T {:+.1}°  Z {:.2}x  R {:+.1}°{}",
@@ -808,7 +2656,7 @@ impl NadirView {
                 .bg(theme.secondary)
                 .border_1()
                 .border_color(if is_active {
-                    rgb(0x38bdf8).into()
+                    theme.primary
                 } else {
                     theme.border
                 });
@@ -819,7 +2667,11 @@ impl NadirView {
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(div().flex_1().child(Input::new(&self.rename_input).small()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.rename_input).xsmall()),
+                        )
                         .child(
                             Button::new(SharedString::from(format!("rename-ok-{shot_id}")))
                                 .xsmall()
@@ -855,7 +2707,30 @@ impl NadirView {
                     .justify_between()
                     .gap_2()
                     .child(div().text_sm().font_semibold().child(shot_name.clone()));
-                let mut badges = div().flex().items_center().gap_1();
+                let mut badges = div().flex().flex_wrap().items_center().gap_1();
+                if linked_count > 0 {
+                    badges = badges.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.accent)
+                            .text_xs()
+                            .text_color(theme.accent_foreground)
+                            .child(format!("{} cams", linked_count + 1)),
+                    );
+                } else if multi_cam && let Some(cid) = shot.camera_id {
+                    badges = badges.child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.muted)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(self.camera_label_by_id(cid)),
+                    );
+                }
                 if is_boot {
                     badges = badges.child(
                         div()
@@ -864,7 +2739,7 @@ impl NadirView {
                             .rounded_sm()
                             .bg(rgba(0xf59e0b2a))
                             .text_xs()
-                            .text_color(rgb(0xfcd34d))
+                            .text_color(rgb(0xd97706))
                             .child("Boot"),
                     );
                 }
@@ -874,15 +2749,128 @@ impl NadirView {
                             .px_1p5()
                             .py_0p5()
                             .rounded_sm()
-                            .bg(rgba(0x38bdf82a))
+                            .bg(theme.accent)
                             .text_xs()
-                            .text_color(rgb(0x7dd3fc))
+                            .text_color(theme.primary)
                             .child("Active"),
                     );
                 }
                 header = header.child(badges);
                 card = card.child(header);
             }
+
+            let mut actions = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new(SharedString::from(format!("recall-{shot_id}")))
+                        .xsmall()
+                        .primary()
+                        .label("Recall")
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.backend.send_command(Command::RecallShot {
+                                id: shot_id,
+                                speed: None,
+                                apply_image_settings: None,
+                            });
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("update-{shot_id}")))
+                        .xsmall()
+                        .label("Update")
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.backend.send_command(Command::UpdateShot {
+                                id: shot_id,
+                                include_image_settings: None,
+                            });
+                        })),
+                );
+
+            if multi_cam && !active_is_primary {
+                if active_is_linked_secondary {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("unlink-{shot_id}")))
+                            .xsmall()
+                            .label("Unlink")
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.backend.unlink_camera_from_shot(shot_id, active_cam_id);
+                            })),
+                    );
+                } else {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("link-{shot_id}")))
+                            .xsmall()
+                            .icon(Icon::new(IconName::Link2))
+                            .label("Link")
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.backend.link_active_camera_to_shot(
+                                    shot_id,
+                                    this.include_image_on_save,
+                                );
+                            })),
+                    );
+                }
+            }
+
+            actions = actions
+                .child(
+                    Button::new(SharedString::from(format!("rename-{shot_id}")))
+                        .xsmall()
+                        .label("Rename")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.renaming_shot_id = Some(shot_id);
+                            let existing = shot_name.clone();
+                            this.rename_input.update(cx, |s, cx| {
+                                s.set_value(existing, window, cx);
+                            });
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("boot-{shot_id}")))
+                        .xsmall()
+                        .label(if is_boot { "Unboot" } else { "Boot" })
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.backend.send_command(Command::SetBootShot {
+                                id: if is_boot { None } else { Some(shot_id) },
+                            });
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("up-{shot_id}")))
+                        .xsmall()
+                        .ghost()
+                        .label("↑")
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            if let Some(ids) = up_ids.clone() {
+                                this.backend.send_command(Command::ReorderShots { ids });
+                            }
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("down-{shot_id}")))
+                        .xsmall()
+                        .ghost()
+                        .label("↓")
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            if let Some(ids) = down_ids.clone() {
+                                this.backend.send_command(Command::ReorderShots { ids });
+                            }
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("del-{shot_id}")))
+                        .xsmall()
+                        .ghost()
+                        .label("Del")
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.backend
+                                .send_command(Command::DeleteShot { id: shot_id });
+                        })),
+                );
 
             card = card
                 .child(
@@ -891,103 +2879,76 @@ impl NadirView {
                         .text_color(theme.muted_foreground)
                         .child(meta),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Button::new(SharedString::from(format!("recall-{shot_id}")))
-                                .xsmall()
-                                .primary()
-                                .label("Recall")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.backend.send_command(Command::RecallShot {
-                                        id: shot_id,
-                                        speed: None,
-                                        apply_image_settings: None,
-                                    });
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("update-{shot_id}")))
-                                .xsmall()
-                                .label("Update")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.backend.send_command(Command::UpdateShot {
-                                        id: shot_id,
-                                        include_image_settings: None,
-                                    });
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("rename-{shot_id}")))
-                                .xsmall()
-                                .label("Rename")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.renaming_shot_id = Some(shot_id);
-                                    let existing = shot_name.clone();
-                                    this.rename_input.update(cx, |s, cx| {
-                                        s.set_value(existing, window, cx);
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("boot-{shot_id}")))
-                                .xsmall()
-                                .label(if is_boot { "Unboot" } else { "Boot" })
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.backend.send_command(Command::SetBootShot {
-                                        id: if is_boot { None } else { Some(shot_id) },
-                                    });
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("up-{shot_id}")))
-                                .xsmall()
-                                .ghost()
-                                .label("↑")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    if let Some(ids) = up_ids.clone() {
-                                        this.backend.send_command(Command::ReorderShots { ids });
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("down-{shot_id}")))
-                                .xsmall()
-                                .ghost()
-                                .label("↓")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    if let Some(ids) = down_ids.clone() {
-                                        this.backend.send_command(Command::ReorderShots { ids });
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("del-{shot_id}")))
-                                .xsmall()
-                                .ghost()
-                                .label("Del")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.backend
-                                        .send_command(Command::DeleteShot { id: shot_id });
-                                })),
-                        ),
-                );
+                .child(actions);
 
             list = list.child(card);
         }
 
+        let filter_bar = multi_cam.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child({
+                    let mut b = Button::new("filter-active-cam")
+                        .xsmall()
+                        .label("This Cam")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.shot_filter = ShotFilter::ActiveCamera;
+                            cx.notify();
+                        }));
+                    if self.shot_filter == ShotFilter::ActiveCamera {
+                        b = b.primary();
+                    }
+                    b
+                })
+                .child({
+                    let mut b = Button::new("filter-all-cams")
+                        .xsmall()
+                        .label("All")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.shot_filter = ShotFilter::All;
+                            cx.notify();
+                        }));
+                    if self.shot_filter == ShotFilter::All {
+                        b = b.primary();
+                    }
+                    b
+                })
+                .child({
+                    let mut b = Button::new("filter-linked-cams")
+                        .xsmall()
+                        .label("Linked")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.shot_filter = ShotFilter::LinkedOnly;
+                            cx.notify();
+                        }));
+                    if self.shot_filter == ShotFilter::LinkedOnly {
+                        b = b.primary();
+                    }
+                    b
+                })
+        });
+
+        let link_checkbox = multi_cam.then(|| {
+            Checkbox::new("link-all-save")
+                .label(format!(
+                    "Link all connected cameras ({connected_cams} online)"
+                ))
+                .checked(self.link_all_on_save)
+                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                    this.link_all_on_save = *checked;
+                    cx.notify();
+                }))
+        });
+
         div()
             .flex()
             .flex_col()
-            .w(px(340.0))
+            .w(px(320.0))
             .h_full()
             .p_3()
-            .gap_3()
+            .gap_2p5()
             .border_r_1()
             .border_color(theme.border)
             .child(
@@ -1003,6 +2964,7 @@ impl NadirView {
                             .child(format!("{total} saved")),
                     ),
             )
+            .children(filter_bar)
             // Save new shot form
             .child(
                 div()
@@ -1030,17 +2992,7 @@ impl NadirView {
                                     .primary()
                                     .label("Save")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let name =
-                                            this.shot_name_input.read(cx).value().trim().to_owned();
-                                        if !name.is_empty() {
-                                            this.backend.send_command(Command::SaveShot {
-                                                name,
-                                                include_image_settings: this.include_image_on_save,
-                                            });
-                                            this.shot_name_input.update(cx, |s, cx| {
-                                                s.set_value("", window, cx);
-                                            });
-                                        }
+                                        this.save_new_shot(window, cx);
                                     })),
                             ),
                     )
@@ -1052,69 +3004,222 @@ impl NadirView {
                                 this.include_image_on_save = *checked;
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .children(link_checkbox),
             )
             .child(list)
-            // Hardware boot initial state (Slot 0) with two-step confirmation
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(if self.confirm_boot_home {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .w_full()
-                            .child(
-                                Button::new("boot-home-confirm")
-                                    .xsmall()
-                                    .danger()
-                                    .label("Confirm Slot 0 Boot Home")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_boot_home = false;
-                                        this.backend.send_command(Command::SetBootHome {
-                                            slot: 0,
-                                            name: "Nadir Home".to_owned(),
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("boot-home-cancel")
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_boot_home = false;
-                                        cx.notify();
-                                    })),
-                            )
-                    } else {
-                        div().child(
-                            Button::new("boot-home-ask")
-                                .xsmall()
-                                .label("Set Current as Hardware Boot Home (Slot 0)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_boot_home = true;
-                                    cx.notify();
-                                })),
+    }
+
+    fn render_inline_preview_card(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if !self.preview_visible || self.preview_popped.load(Ordering::Acquire) {
+            return None;
+        }
+        let theme = cx.theme();
+        let snap = &self.preview_snapshot;
+        let current_device = snap.selected_device.clone();
+        let current_res = snap.target_resolution;
+        let res_choices = build_resolution_choices(&snap.supported_resolutions);
+
+        let meta_badge = match (snap.source_resolution, snap.render_resolution) {
+            (Some((sw, sh)), Some((rw, rh))) if (sw, sh) != (rw, rh) => {
+                format!("{sw}×{sh} → {rw}×{rh} · {:.0} fps", snap.fps)
+            }
+            (_, Some((rw, rh))) => format!("{rw}×{rh} · {:.0} fps", snap.fps),
+            _ if snap.running => "Starting stream…".to_owned(),
+            _ => "Stopped".to_owned(),
+        };
+
+        let mut res_row = div().flex().flex_wrap().items_center().gap_1();
+        {
+            let dev = current_device.clone();
+            let mut b = Button::new("inline-res-native")
+                .xsmall()
+                .label("Native")
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.start_preview_with(dev.clone(), None);
+                }));
+            if current_res.is_none() {
+                b = b.primary();
+            }
+            res_row = res_row.child(b);
+        }
+        for (w, h) in res_choices {
+            let dev = current_device.clone();
+            let label = match (w, h) {
+                (640, 360) => "360p".to_owned(),
+                (1280, 720) => "720p".to_owned(),
+                (1920, 1080) => "1080p".to_owned(),
+                (2560, 1440) => "1440p".to_owned(),
+                (3840, 2160) => "4K".to_owned(),
+                _ => format!("{w}×{h}"),
+            };
+            let mut b = Button::new(SharedString::from(format!("inline-res-{w}x{h}")))
+                .xsmall()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.start_preview_with(dev.clone(), Some((w, h)));
+                }));
+            if current_res == Some((w, h)) {
+                b = b.primary();
+            }
+            res_row = res_row.child(b);
+        }
+
+        let mut dev_row = div().flex().flex_wrap().items_center().gap_1();
+        for (idx, name) in snap.devices.iter().enumerate() {
+            let name_click = name.clone();
+            let active = snap.selected_device.as_deref() == Some(name.as_str());
+            let mut b = Button::new(SharedString::from(format!("inline-dev-{idx}")))
+                .xsmall()
+                .label(name.clone())
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.start_preview_with(Some(name_click.clone()), current_res);
+                }));
+            if active {
+                b = b.primary();
+            }
+            dev_row = dev_row.child(b);
+        }
+
+        let viewport = if let Some(frame) = &self.rendered_preview_frame {
+            div()
+                .w_full()
+                .h(px(260.0))
+                .rounded_md()
+                .overflow_hidden()
+                .bg(rgb(0x05070b))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(Arc::clone(frame))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+        } else {
+            let msg = snap.error.clone().unwrap_or_else(|| {
+                if snap.running {
+                    format!(
+                        "Waiting for frames at {}…",
+                        format_resolution_label(current_res)
+                    )
+                } else {
+                    "Click Start to stream the UVC feed.".to_owned()
+                }
+            });
+            div()
+                .w_full()
+                .h(px(200.0))
+                .rounded_md()
+                .bg(rgb(0x05070b))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_3()
+                .child(div().text_xs().text_color(rgb(0x94a3b8)).child(msg))
+        };
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_2p5()
+                .rounded_md()
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_sm().font_semibold().child("Live Preview"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(meta_badge),
+                                ),
                         )
-                    }),
-            )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("inline-prev-refresh")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.preview.refresh_devices();
+                                        })),
+                                )
+                                .child(if snap.running {
+                                    Button::new("inline-prev-stop")
+                                        .xsmall()
+                                        .label("Stop")
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            this.preview.stop();
+                                        }))
+                                } else {
+                                    let dev = current_device.clone();
+                                    Button::new("inline-prev-start")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Start")
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.start_preview_with(dev.clone(), current_res);
+                                        }))
+                                })
+                                .child(
+                                    Button::new("inline-prev-popout")
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::ExternalLink))
+                                        .label("Pop Out")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_popout_preview(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("inline-prev-hide")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(Icon::new(IconName::X))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_inline_preview(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .child(viewport)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(dev_row)
+                        .child(res_row),
+                ),
+        )
     }
 
     fn render_motion_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let inline_preview = self.render_inline_preview_card(cx);
         let theme = cx.theme();
         let st = &self.snapshot.status;
         let lock = st.axis_lock;
         let step_deg = self.nudge_step_deg;
-
-        let zoom_val = self.zoom_slider.read(cx).value().end();
-        let roll_val = self.roll_slider.read(cx).value().end();
 
         let pose_summary = format!(
             "Pan {}   Tilt {}   Zoom {}   Roll {}",
@@ -1164,7 +3269,7 @@ impl NadirView {
                                 .rounded_sm()
                                 .bg(rgba(0xf59e0b33))
                                 .text_xs()
-                                .text_color(rgb(0xfcd34d))
+                                .text_color(rgb(0xd97706))
                                 .child("NEAR GRAVITY SINGULARITY")
                         } else {
                             div()
@@ -1195,7 +3300,7 @@ impl NadirView {
                 box_el = box_el.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xf87171))
+                        .text_color(rgb(0xef4444))
                         .child(format!("Flags: warn={} err={}", t.warn_flag, t.error_flag)),
                 );
             }
@@ -1218,8 +3323,10 @@ impl NadirView {
             let mut btn = Button::new(SharedString::from(format!("step-{deg}")))
                 .xsmall()
                 .label(format!("{deg}°"))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.nudge_step_deg = deg;
+                    this.nudge_step_input
+                        .update(cx, |s, cx| s.set_value(format!("{deg}"), window, cx));
                     cx.notify();
                 }));
             if active {
@@ -1227,19 +3334,35 @@ impl NadirView {
             }
             step_buttons = step_buttons.child(btn);
         }
+        step_buttons = step_buttons
+            .child(
+                div()
+                    .w(px(58.0))
+                    .child(Input::new(&self.nudge_step_input).xsmall()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("°"),
+            );
 
         div()
             .id("motion-column")
             .flex()
             .flex_col()
             .flex_1()
+            .min_h_0()
             .h_full()
             .p_3()
+            .pr_4()
             .gap_3()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .border_r_1()
             .border_color(theme.border)
-            // Live pose summary
+            // Optional inline live preview card
+            .children(inline_preview)
+            // Live pose summary + Direct Pan/Tilt numeric target card
             .child(
                 div()
                     .p_2p5()
@@ -1248,29 +3371,83 @@ impl NadirView {
                     .border_1()
                     .border_color(theme.border)
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().font_semibold().child(pose_summary))
-                    .child(if self.snapshot.moving {
+                    .flex_col()
+                    .gap_2()
+                    .child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(rgba(0x38bdf828))
-                            .text_xs()
-                            .text_color(rgb(0x7dd3fc))
-                            .child(format!(
-                                "Moving ({:?})",
-                                self.snapshot
-                                    .moving_reason
-                                    .unwrap_or(nadir_protocol::MotionReason::Jog)
-                            ))
-                    } else {
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().font_semibold().child(pose_summary))
+                            .child(if self.snapshot.moving {
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme.accent)
+                                    .text_xs()
+                                    .text_color(theme.primary)
+                                    .child(format!(
+                                        "Moving ({:?})",
+                                        self.snapshot
+                                            .moving_reason
+                                            .unwrap_or(nadir_protocol::MotionReason::Jog)
+                                    ))
+                            } else {
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Idle")
+                            }),
+                    )
+                    .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Idle")
-                    }),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt_1p5()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Pan°"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(72.0))
+                                            .child(Input::new(&self.pan_target_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Tilt°"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(72.0))
+                                            .child(Input::new(&self.tilt_target_input).xsmall()),
+                                    ),
+                            )
+                            .child(
+                                Button::new("goto-pan-tilt")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Move to Angle")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.commit_pan_tilt_inputs(window, cx);
+                                    })),
+                            ),
+                    ),
             )
             // Virtual joystick + Single-Axis Lock + Fine Nudges
             .child(
@@ -1354,8 +3531,10 @@ impl NadirView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_between()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .text_xs()
@@ -1367,9 +3546,10 @@ impl NadirView {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .justify_center()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .child(
                                         Button::new("nudge-pan-left")
                                             .small()
@@ -1421,7 +3601,7 @@ impl NadirView {
                             ),
                     ),
             )
-            // Zoom card
+            // Zoom card (slider + direct numeric input + hold/step controls)
             .child(
                 div()
                     .flex()
@@ -1437,8 +3617,24 @@ impl NadirView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_sm().font_semibold().child("Zoom"))
-                            .child(div().text_xs().child(format!("{zoom_val:.2}x"))),
+                            .child(div().text_sm().font_semibold().child("Zoom (1–12×)"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(68.0))
+                                            .child(Input::new(&self.zoom_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("×"),
+                                    ),
+                            ),
                     )
                     .child(Slider::new(&self.zoom_slider))
                     .child(
@@ -1459,10 +3655,17 @@ impl NadirView {
                                             .py_1()
                                             .rounded_md()
                                             .bg(if self.zoom_hold_dir.is_some_and(|d| d < 0.0) {
-                                                rgb(0x38bdf8).into()
+                                                theme.primary
                                             } else {
                                                 theme.background
                                             })
+                                            .text_color(
+                                                if self.zoom_hold_dir.is_some_and(|d| d < 0.0) {
+                                                    theme.primary_foreground
+                                                } else {
+                                                    theme.foreground
+                                                },
+                                            )
                                             .border_1()
                                             .border_color(theme.border)
                                             .text_xs()
@@ -1493,10 +3696,17 @@ impl NadirView {
                                             .py_1()
                                             .rounded_md()
                                             .bg(if self.zoom_hold_dir.is_some_and(|d| d > 0.0) {
-                                                rgb(0x38bdf8).into()
+                                                theme.primary
                                             } else {
                                                 theme.background
                                             })
+                                            .text_color(
+                                                if self.zoom_hold_dir.is_some_and(|d| d > 0.0) {
+                                                    theme.primary_foreground
+                                                } else {
+                                                    theme.foreground
+                                                },
+                                            )
                                             .border_1()
                                             .border_color(theme.border)
                                             .text_xs()
@@ -1574,7 +3784,7 @@ impl NadirView {
                             ),
                     ),
             )
-            // Roll trim card
+            // Roll trim card (slider + direct numeric input + step buttons)
             .child(
                 div()
                     .flex()
@@ -1591,7 +3801,23 @@ impl NadirView {
                             .items_center()
                             .justify_between()
                             .child(div().text_sm().font_semibold().child("Roll Trim (±10°)"))
-                            .child(div().text_xs().child(format!("{roll_val:+.1}°"))),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w(px(68.0))
+                                            .child(Input::new(&self.roll_input).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("°"),
+                                    ),
+                            ),
                     )
                     .child(Slider::new(&self.roll_slider))
                     .child(
@@ -1642,151 +3868,24 @@ impl NadirView {
                             )),
                     ),
             )
-            .child(self.render_gamepad_card(cx))
             .child(telemetry_block)
-    }
-
-    fn render_gamepad_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let gp = &self.snapshot.gamepad;
-
-        let (dot_color, status_text) = if let Some(err) = &gp.init_error {
-            (rgb(0xf59e0b), err.clone())
-        } else if let Some(name) = &gp.active_name {
-            let extra = if gp.connected_count > 1 {
-                format!(" (+{} more)", gp.connected_count - 1)
-            } else {
-                String::new()
-            };
-            if gp.enabled {
-                (rgb(0x22c55e), format!("{name}{extra}"))
-            } else {
-                (rgb(0xf59e0b), format!("{name}{extra} — Disabled"))
-            }
-        } else {
-            (rgb(0x64748b), "No game controller connected".to_owned())
-        };
-
-        let bumper_badge = gp.bumper_lock.map(|lock| {
-            let label = match lock {
-                AxisLock::PanOnly => "L1 Pan Lock",
-                AxisLock::TiltOnly => "R1 Tilt Lock",
-                AxisLock::Free => "Free",
-            };
-            div()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .bg(rgba(0x38bdf82a))
-                .text_xs()
-                .text_color(rgb(0x7dd3fc))
-                .child(label)
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .p_3()
-            .rounded_md()
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_sm().font_semibold().child("Game Controller"))
-                            .children(bumper_badge),
-                    )
-                    .child(
-                        Switch::new("gamepad-enabled")
-                            .label(if gp.enabled { "Enabled" } else { "Disabled" })
-                            .checked(gp.enabled)
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.backend.set_gamepad_enabled(*checked);
-                                this.snapshot.gamepad.enabled = *checked;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot_color))
-                            .child(div().text_xs().child(status_text)),
-                    )
-                    .child(
-                        Checkbox::new("gamepad-background")
-                            .label("Allow unfocused")
-                            .checked(gp.background_input)
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.backend.set_gamepad_background_input(*checked);
-                                this.snapshot.gamepad.background_input = *checked;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("L-Stick: Pan/Tilt  •  L1/R1: Pan/Tilt Lock  •  L3: Cycle Lock  •  L2/R2: Zoom")
-                    .child("D-Pad: 1° Nudge  •  R-Stick X / Start+D-Pad: Roll ±0.5° (R3: 0°)")
-                    .child("A/X: Next/Prev Shot  •  Select+D-Pad: Shots 1–4  •  Y: Save Shot  •  B: STOP"),
-            )
     }
 
     fn render_image_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let cfg = &self.snapshot.config;
         let st = &self.snapshot.status;
-
-        let ev_val = self.exp_ev_slider.read(cx).value().end();
-        let kelvin_val = self.wb_kelvin_slider.read(cx).value().end().round() as u32;
-        let focus_val = self.focus_pos_slider.read(cx).value().end().round() as u32;
-
-        let luma_val = self.pic_luma_slider.read(cx).value().end().round() as u32;
-        let contrast_val = self.pic_contrast_slider.read(cx).value().end().round() as u32;
-        let sat_val = self.pic_saturation_slider.read(cx).value().end().round() as u32;
-        let sharp_val = self.pic_sharpness_slider.read(cx).value().end().round() as u32;
-        let tone_val = self.pic_tone_slider.read(cx).value().end().round() as u32;
-
-        let speed_cfg = cfg.default_speed;
-        let inverted_cfg = cfg.inverted_mount;
-        let arc_cfg = cfg.singularity_arc_enabled;
-        let trim_cfg = cfg.roll_encoder_trim_enabled;
 
         div()
             .id("image-column")
             .flex()
             .flex_col()
-            .w(px(340.0))
+            .w(px(345.0))
+            .min_h_0()
             .h_full()
             .p_3()
+            .pr_4()
             .gap_3()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             // Exposure, WB, Focus card
             .child(
                 div()
@@ -1828,46 +3927,141 @@ impl NadirView {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child("EV Compensation")
-                                    .child(format!("{ev_val:+.1} EV")),
-                            )
-                            .child(Slider::new(&self.exp_ev_slider)),
-                    )
+                    .child(numeric_slider_row(
+                        "EV Compensation",
+                        "EV",
+                        &self.exp_ev_input,
+                        &self.exp_ev_slider,
+                        theme.muted_foreground,
+                    ))
                     .child(if !self.exp_auto {
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .text_xs()
-                            .child(format!("ISO {}", self.exp_iso))
+                            .flex_col()
+                            .gap_1p5()
                             .child(
                                 div()
                                     .flex()
-                                    .gap_1()
-                                    .child(Button::new("iso-down").xsmall().label("-").on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.exp_iso =
-                                                this.exp_iso.saturating_sub(100).max(100);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(Button::new("iso-up").xsmall().label("+").on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.exp_iso = (this.exp_iso + 100).min(6400);
-                                            cx.notify();
-                                        }),
-                                    )),
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child("ISO (100–6400)")
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("iso-down")
+                                                    .xsmall()
+                                                    .label("−")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.exp_iso = this
+                                                                .exp_iso
+                                                                .saturating_sub(100)
+                                                                .max(100);
+                                                            let v = this.exp_iso;
+                                                            this.exp_iso_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_value(
+                                                                        format!("{v}"),
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div().w(px(64.0)).child(
+                                                    Input::new(&self.exp_iso_input).xsmall(),
+                                                ),
+                                            )
+                                            .child(
+                                                Button::new("iso-up").xsmall().label("+").on_click(
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.exp_iso =
+                                                            (this.exp_iso + 100).min(6400);
+                                                        let v = this.exp_iso;
+                                                        this.exp_iso_input.update(cx, |s, cx| {
+                                                            s.set_value(format!("{v}"), window, cx)
+                                                        });
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child("Shutter Index (9–34)")
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("shutter-down")
+                                                    .xsmall()
+                                                    .label("−")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.exp_shutter = this
+                                                                .exp_shutter
+                                                                .saturating_sub(1)
+                                                                .max(9);
+                                                            let v = this.exp_shutter;
+                                                            this.exp_shutter_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_value(
+                                                                        format!("{v}"),
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(div().w(px(64.0)).child(
+                                                Input::new(&self.exp_shutter_input).xsmall(),
+                                            ))
+                                            .child(
+                                                Button::new("shutter-up")
+                                                    .xsmall()
+                                                    .label("+")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.exp_shutter =
+                                                                (this.exp_shutter + 1).min(34);
+                                                            let v = this.exp_shutter;
+                                                            this.exp_shutter_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_value(
+                                                                        format!("{v}"),
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
                             )
                     } else {
                         div()
@@ -1889,15 +4083,13 @@ impl NadirView {
                                         cx.notify();
                                     })),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child("Color Temp")
-                                    .child(format!("{kelvin_val} K")),
-                            )
-                            .child(Slider::new(&self.wb_kelvin_slider)),
+                            .child(numeric_slider_row(
+                                "Color Temp",
+                                "K",
+                                &self.wb_kelvin_input,
+                                &self.wb_kelvin_slider,
+                                theme.muted_foreground,
+                            )),
                     )
                     .child(
                         div()
@@ -1958,15 +4150,13 @@ impl NadirView {
                                             }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child("Manual Focus")
-                                    .child(format!("{focus_val}")),
-                            )
-                            .child(Slider::new(&self.focus_pos_slider)),
+                            .child(numeric_slider_row(
+                                "Manual Focus",
+                                "",
+                                &self.focus_pos_input,
+                                &self.focus_pos_slider,
+                                theme.muted_foreground,
+                            )),
                     ),
             )
             // Picture / Color, Anti-Flicker, Mirror, HDR card
@@ -1996,23 +4186,41 @@ impl NadirView {
                                     })),
                             ),
                     )
-                    .child(slider_row("Brightness", luma_val, &self.pic_luma_slider))
-                    .child(slider_row(
+                    .child(numeric_slider_row(
+                        "Brightness",
+                        "",
+                        &self.pic_luma_input,
+                        &self.pic_luma_slider,
+                        theme.muted_foreground,
+                    ))
+                    .child(numeric_slider_row(
                         "Contrast",
-                        contrast_val,
+                        "",
+                        &self.pic_contrast_input,
                         &self.pic_contrast_slider,
+                        theme.muted_foreground,
                     ))
-                    .child(slider_row(
+                    .child(numeric_slider_row(
                         "Saturation",
-                        sat_val,
+                        "",
+                        &self.pic_saturation_input,
                         &self.pic_saturation_slider,
+                        theme.muted_foreground,
                     ))
-                    .child(slider_row(
+                    .child(numeric_slider_row(
                         "Sharpness",
-                        sharp_val,
+                        "",
+                        &self.pic_sharpness_input,
                         &self.pic_sharpness_slider,
+                        theme.muted_foreground,
                     ))
-                    .child(slider_row("Tone / Hue", tone_val, &self.pic_tone_slider))
+                    .child(numeric_slider_row(
+                        "Tone / Hue",
+                        "",
+                        &self.pic_tone_input,
+                        &self.pic_tone_slider,
+                        theme.muted_foreground,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -2072,7 +4280,7 @@ impl NadirView {
                             ),
                     ),
             )
-            // Orientation, AI Tracking & Motion Preferences card
+            // Orientation & AI Tracking card (motion prefs & gamepad live in Hamburger menu)
             .child(
                 div()
                     .flex()
@@ -2083,12 +4291,7 @@ impl NadirView {
                     .bg(theme.secondary)
                     .border_1()
                     .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child("Orientation, AI & Motion"),
-                    )
+                    .child(div().text_sm().font_semibold().child("Orientation & AI"))
                     .child(
                         div()
                             .flex()
@@ -2148,69 +4351,45 @@ impl NadirView {
                                     });
                                 }),
                             )),
-                    )
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                Switch::new("cfg-inverted")
-                                    .label("Inverted / Overhead Mount")
-                                    .checked(inverted_cfg)
-                                    .on_change(cx.listener(move |this, v: &bool, _, _| {
-                                        this.backend
-                                            .update_motion_config(speed_cfg, *v, arc_cfg, trim_cfg);
-                                    })),
-                            )
-                            .child(
-                                Switch::new("cfg-arc")
-                                    .label("Center-Crossing Singularity Arc")
-                                    .checked(arc_cfg)
-                                    .on_change(cx.listener(move |this, v: &bool, _, _| {
-                                        this.backend.update_motion_config(
-                                            speed_cfg,
-                                            inverted_cfg,
-                                            *v,
-                                            trim_cfg,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Switch::new("cfg-trim")
-                                    .label("Motor-Encoder Roll Trim")
-                                    .checked(trim_cfg)
-                                    .on_change(cx.listener(move |this, v: &bool, _, _| {
-                                        this.backend.update_motion_config(
-                                            speed_cfg,
-                                            inverted_cfg,
-                                            arc_cfg,
-                                            *v,
-                                        );
-                                    })),
-                            ),
                     ),
             )
     }
 }
 
-fn slider_row(label: &str, value: u32, state: &Entity<SliderState>) -> impl IntoElement {
+fn numeric_slider_row(
+    label: &str,
+    unit: &str,
+    input: &Entity<InputState>,
+    slider: &Entity<SliderState>,
+    unit_color: gpui_kit::Hsla,
+) -> impl IntoElement {
+    let mut right = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(div().w(px(64.0)).child(Input::new(input).xsmall()));
+    if !unit.is_empty() {
+        right = right.child(
+            div()
+                .text_xs()
+                .text_color(unit_color)
+                .child(unit.to_owned()),
+        );
+    }
     div()
         .flex()
         .flex_col()
-        .gap_0p5()
+        .gap_1()
         .child(
             div()
                 .flex()
+                .items_center()
                 .justify_between()
                 .text_xs()
                 .child(label.to_owned())
-                .child(format!("{value}")),
+                .child(right),
         )
-        .child(Slider::new(state))
+        .child(Slider::new(slider))
 }
 
 fn anti_flicker_btn(
@@ -2238,18 +4417,22 @@ impl Render for NadirView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let mut root = div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.render_top_bar(cx));
+            .child(self.render_title_bar(cx));
 
+        if let Some(cam_bar) = self.render_camera_bar(cx) {
+            root = root.child(cam_bar);
+        }
         if let Some(banner) = self.render_banner(cx) {
             root = root.child(banner);
         }
 
-        root.child(
+        root = root.child(
             div()
                 .flex()
                 .flex_row()
@@ -2259,6 +4442,32 @@ impl Render for NadirView {
                 .child(self.render_shots_column(cx))
                 .child(self.render_motion_column(cx))
                 .child(self.render_image_column(cx)),
-        )
+        );
+
+        if let Some(drawer) = self.render_hamburger_drawer(cx) {
+            root = root.child(drawer);
+        }
+
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_parsers_clamp_and_reject_invalid_values() {
+        assert_eq!(parse_clamped_f64(" 2.45 ", 1.0, 12.0), Some(2.45));
+        assert_eq!(parse_clamped_f64("99", 1.0, 12.0), Some(12.0));
+        assert_eq!(parse_clamped_f64("-200", -150.0, 150.0), Some(-150.0));
+        assert_eq!(parse_clamped_f64("NaN", 0.0, 10.0), None);
+        assert_eq!(parse_clamped_f64("inf", 0.0, 10.0), None);
+        assert_eq!(parse_clamped_f64("abc", 0.0, 10.0), None);
+
+        assert_eq!(parse_clamped_u32("5600", 2000, 10000), Some(5600));
+        assert_eq!(parse_clamped_u32("1500.6", 2000, 10000), Some(2000));
+        assert_eq!(parse_clamped_u32("99999", 100, 6400), Some(6400));
+        assert_eq!(parse_clamped_u32("nope", 0, 100), None);
     }
 }

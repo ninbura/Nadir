@@ -4,6 +4,7 @@ mod backend;
 mod convert;
 mod gamepad;
 mod instance;
+mod preview;
 mod server;
 mod ui;
 
@@ -13,25 +14,33 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{AppContext as _, Bounds, Size, WindowBounds, WindowOptions, px};
+use gpui_kit::component::TitleBar;
+use gpui_kit::{
+    AppContext as _, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, point, px,
+};
 use nadir_core::{Config, ShotStore};
 use tracing_subscriber::EnvFilter;
 
 use crate::backend::BackendRuntime;
 use crate::gamepad::GamepadRuntime;
 use crate::instance::InstanceGuard;
+use crate::preview::PreviewRuntime;
 use crate::ui::NadirView;
+use crate::ui::theme::apply_nadir_theme;
 
-/// Owns both background runtimes and guarantees the gamepad thread shuts down (stopping any
-/// gamepad-owned jog) before the Tokio backend tears down.
+/// Owns all background runtimes and guarantees the preview & gamepad threads shut down
+/// (stopping any gamepad-owned jog) before the Tokio backend tears down.
 struct AppRuntimes {
+    preview: Option<PreviewRuntime>,
     gamepad: GamepadRuntime,
     backend: BackendRuntime,
 }
 
 impl AppRuntimes {
     fn shutdown(self) {
+        if let Some(preview) = self.preview {
+            preview.shutdown();
+        }
         self.gamepad.shutdown();
         self.backend.shutdown();
     }
@@ -107,15 +116,20 @@ fn main() -> Result<()> {
 
     let mut config = Config::load(&config_path)
         .with_context(|| format!("loading config from {}", config_path.display()))?;
+    config.ensure_cameras();
     config
         .apply_env()
         .context("applying environment overrides")?;
     if let Some(ip) = cli.ip {
         config.camera_ip = Some(ip);
+        if let Some(active) = config.active_camera_mut() {
+            active.ip = Some(ip);
+        }
     }
     if let Some(port) = cli.port {
         config.api_port = port;
     }
+    let initial_theme = config.theme;
 
     let store = ShotStore::open(&shots_path)
         .with_context(|| format!("opening shot store at {}", shots_path.display()))?;
@@ -127,7 +141,14 @@ fn main() -> Result<()> {
         handle.set_gamepad_background_input(true);
     }
     let gamepad = GamepadRuntime::start(handle.clone());
+    let preview_rt = if cli.headless {
+        None
+    } else {
+        Some(PreviewRuntime::start())
+    };
+    let preview_handle = preview_rt.as_ref().map(PreviewRuntime::handle);
     let runtimes = AppRuntimes {
+        preview: preview_rt,
         gamepad,
         backend: runtime,
     };
@@ -148,15 +169,26 @@ fn main() -> Result<()> {
     let runtime_slot = Arc::new(Mutex::new(Some(runtimes)));
     let quit_slot = Arc::clone(&runtime_slot);
 
+    let preview_for_ui = preview_handle.context("preview runtime missing in GUI mode")?;
+
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            apply_nadir_theme(initial_theme, cx);
 
-            // Quit when the main window closes so macOS doesn't leave a windowless process running.
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+            let main_window_slot: Arc<Mutex<Option<gpui_kit::AnyWindowHandle>>> =
+                Arc::new(Mutex::new(None));
+            let main_slot_for_close = Arc::clone(&main_window_slot);
+            // Quit whenever the main controller window closes (so an open pop-out preview never
+            // leaves a control-less process behind) or when all windows are closed.
+            cx.on_window_closed(move |cx, _| {
+                let main_closed = main_slot_for_close
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|main_handle| !cx.windows().contains(&main_handle));
+                if main_closed || cx.windows().is_empty() {
                     cx.quit();
                 }
             })
@@ -178,21 +210,37 @@ fn main() -> Result<()> {
             let bounds = Bounds::centered(
                 None,
                 Size {
-                    width: px(1200.0),
-                    height: px(800.0),
+                    width: px(1280.0),
+                    height: px(840.0),
                 },
                 cx,
             );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..WindowOptions::default()
+                window_min_size: Some(Size {
+                    width: px(960.0),
+                    height: px(640.0),
+                }),
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.0), px(14.0))),
+                }),
+                ..TitleBar::window_options()
             };
-            if let Err(err) = gpui_kit::open_window(options, cx, move |window, cx| {
+            match gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Nadir — Unofficial Controller for OBSBOT Tail 2");
-                cx.new(|cx| NadirView::new(handle.clone(), window, cx))
+                cx.new(|cx| NadirView::new(handle.clone(), preview_for_ui.clone(), window, cx))
             }) {
-                tracing::error!("failed to open Nadir window: {err}");
-                cx.quit();
+                Ok((win_handle, _)) => {
+                    if let Ok(mut guard) = main_window_slot.lock() {
+                        *guard = Some(win_handle);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!("failed to open Nadir window: {err}");
+                    cx.quit();
+                }
             }
         });
 

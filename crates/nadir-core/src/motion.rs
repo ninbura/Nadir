@@ -10,7 +10,9 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::{sleep, sleep_until};
 use uuid::Uuid;
 
-use crate::config::{Config, DEFAULT_RECALL_SPEED, DEFAULT_ROLL_ENCODER_DEADBAND_DEG};
+use crate::config::{
+    CameraProfile, Config, DEFAULT_RECALL_SPEED, DEFAULT_ROLL_ENCODER_DEADBAND_DEG,
+};
 use crate::error::{Error, Result};
 use crate::http::{GimbalTelemetry, HttpClient, PowerState, clamp_roll_bias, clamp_zoom};
 use crate::shot::Shot;
@@ -87,6 +89,14 @@ impl JogMapping {
     pub fn from_config(cfg: &Config) -> Self {
         Self {
             inverted_mount: cfg.inverted_mount,
+            ..Self::default()
+        }
+    }
+
+    /// Build a [`JogMapping`] wired to a specific [`CameraProfile`].
+    pub fn from_camera_profile(cam: &CameraProfile) -> Self {
+        Self {
+            inverted_mount: cam.inverted_mount,
             ..Self::default()
         }
     }
@@ -466,6 +476,22 @@ impl From<&Config> for RecallOptions {
     }
 }
 
+impl From<&CameraProfile> for RecallOptions {
+    fn from(cam: &CameraProfile) -> Self {
+        Self {
+            speed: cam.default_speed.clamp(1, 24),
+            singularity_arc: cam.singularity_arc_enabled,
+            roll_encoder_trim: cam.roll_encoder_trim_enabled,
+            roll_encoder_deadband_deg: if cam.roll_encoder_deadband_deg.is_finite() {
+                cam.roll_encoder_deadband_deg.max(0.05)
+            } else {
+                DEFAULT_ROLL_ENCODER_DEADBAND_DEG
+            },
+            apply_image_settings: true,
+        }
+    }
+}
+
 /// Summary of a completed shot recall, including settled readback values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecallReport {
@@ -609,6 +635,7 @@ impl CameraController {
         Ok(Shot {
             id: Uuid::new_v4(),
             name: name.into(),
+            camera_id: None,
             pan_deg: (pos.pan_deg() * 1000.0).round() / 1000.0,
             tilt_deg: (pos.tilt_deg() * 1000.0).round() / 1000.0,
             zoom: clamp_zoom(zoom)?,
@@ -617,6 +644,7 @@ impl CameraController {
             exposure,
             white_balance,
             focus,
+            linked_poses: Vec::new(),
         })
     }
 
@@ -642,36 +670,9 @@ impl CameraController {
             let mut visca = self.visca.lock().await;
 
             if opts.singularity_arc {
-                let start = visca.inquire_pan_tilt().await?;
-                if let Some((wp_pan, wp_tilt)) = plan_center_crossing_arc(
-                    start.pan_deg(),
-                    start.tilt_deg(),
-                    shot.pan_deg,
-                    shot.tilt_deg,
-                ) {
-                    arced = true;
-                    visca.move_pan_tilt_absolute(wp_pan, wp_tilt, speed).await?;
-                    // Scale waypoint deadline to distance & speed and fail closed if not reached.
-                    let dist = (start.pan_deg() - wp_pan)
-                        .abs()
-                        .max((start.tilt_deg() - wp_tilt).abs());
-                    let secs = ((dist / f64::from(speed).max(4.0)) + 4.0).clamp(5.0, 10.0);
-                    let wp_deadline = Instant::now() + Duration::from_secs_f64(secs);
-                    let mut reached = false;
-                    while Instant::now() < wp_deadline {
-                        sleep(Duration::from_millis(60)).await;
-                        let cur = visca.inquire_pan_tilt().await?;
-                        if cur.tilt_deg() >= -20.0 && cur.pan_deg().abs() <= 8.0 {
-                            reached = true;
-                            break;
-                        }
-                    }
-                    if !reached {
-                        return Err(Error::Timeout(
-                            "center-crossing safe waypoint (aborted before final slew to avoid roll stop)".to_owned(),
-                        ));
-                    }
-                }
+                arced =
+                    maybe_execute_singularity_arc(&mut visca, shot.pan_deg, shot.tilt_deg, speed)
+                        .await?;
             }
 
             // Critical firmware quirk: final VISCA pan/tilt must precede zoom,
@@ -737,6 +738,32 @@ impl CameraController {
             roll_joint_deg: final_joint,
             roll_trim_steps,
         })
+    }
+
+    /// Move pan and tilt to exact absolute angles in degrees over VISCA.
+    ///
+    /// When `singularity_arc` is `true`, cross-center steep moves first arc over `(0°, -15°)`
+    /// to avoid `-90°` gravity singularity roll wrapping.
+    pub async fn set_pan_tilt(
+        &self,
+        pan_deg: f64,
+        tilt_deg: f64,
+        speed: u8,
+        singularity_arc: bool,
+    ) -> Result<PanTiltPosition> {
+        validate_pan_tilt_degrees(pan_deg, tilt_deg)?;
+        let speed = speed.clamp(1, 24);
+        let _guard = self.motion_lock.lock().await;
+        let mut visca = self.visca.lock().await;
+
+        if singularity_arc {
+            let _ = maybe_execute_singularity_arc(&mut visca, pan_deg, tilt_deg, speed).await?;
+        }
+
+        visca
+            .move_pan_tilt_absolute(pan_deg, tilt_deg, speed)
+            .await?;
+        wait_pan_tilt_settled(&mut visca, pan_deg, tilt_deg, Duration::from_secs(8)).await
     }
 
     /// Nudge ONLY the pan axis by `delta_deg` without changing tilt.
@@ -915,6 +942,43 @@ pub async fn wake_camera(http: &HttpClient, wait_for_unstow: bool) -> Result<Gim
     Err(Error::Timeout(
         "camera wake and gimbal un-stow settle".to_owned(),
     ))
+}
+
+async fn maybe_execute_singularity_arc(
+    visca: &mut ViscaTransport,
+    target_pan: f64,
+    target_tilt: f64,
+    speed: u8,
+) -> Result<bool> {
+    let start = visca.inquire_pan_tilt().await?;
+    let Some((wp_pan, wp_tilt)) =
+        plan_center_crossing_arc(start.pan_deg(), start.tilt_deg(), target_pan, target_tilt)
+    else {
+        return Ok(false);
+    };
+    visca.move_pan_tilt_absolute(wp_pan, wp_tilt, speed).await?;
+    // Scale waypoint deadline to distance & speed and fail closed if not reached.
+    let dist = (start.pan_deg() - wp_pan)
+        .abs()
+        .max((start.tilt_deg() - wp_tilt).abs());
+    let secs = ((dist / f64::from(speed).max(4.0)) + 4.0).clamp(5.0, 10.0);
+    let wp_deadline = Instant::now() + Duration::from_secs_f64(secs);
+    let mut reached = false;
+    while Instant::now() < wp_deadline {
+        sleep(Duration::from_millis(60)).await;
+        let cur = visca.inquire_pan_tilt().await?;
+        if cur.tilt_deg() >= -20.0 && cur.pan_deg().abs() <= 8.0 {
+            reached = true;
+            break;
+        }
+    }
+    if !reached {
+        return Err(Error::Timeout(
+            "center-crossing safe waypoint (aborted before final slew to avoid roll stop)"
+                .to_owned(),
+        ));
+    }
+    Ok(true)
 }
 
 async fn wait_pan_tilt_settled(

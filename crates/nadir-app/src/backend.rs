@@ -1,6 +1,6 @@
 //! Dedicated Tokio backend runtime bridging `nadir-core`, GPUI, and the local WebSocket server.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use futures_util::future::join_all;
 use nadir_core::{
-    CameraController, Config, HttpClient, JogInput, JogMapping, JogSession,
-    PowerState as CorePower, RecallOptions, ShotStore, StatusWatcher, wake_camera,
+    AppTheme, CameraController, CameraProfile, Config, HttpClient, JogInput, JogMapping,
+    JogSession, LinkedCameraPose, PowerState as CorePower, RecallOptions, ShotStore, StatusWatcher,
+    wake_camera,
 };
 use nadir_protocol::{
     AxisLock, CameraStatusPayload, Command, ErrorCode, Event, MotionReason, NudgeAxis, Orientation,
@@ -44,10 +46,35 @@ pub struct BannerMessage {
     pub text: String,
 }
 
+/// Lightweight per-camera summary exposed to the desktop UI switcher and manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraSummary {
+    /// Stable camera profile UUID.
+    pub id: Uuid,
+    /// User-assigned camera label (e.g. `"Overhead"`).
+    pub name: String,
+    /// Configured LAN IP address, if any.
+    pub ip: Option<IpAddr>,
+    /// Whether this camera currently has an active control connection.
+    pub connected: bool,
+    /// Latest reachability / hibernate power state.
+    pub power_state: PowerState,
+    /// Firmware-advertised camera name when connected, if known.
+    pub camera_name: Option<String>,
+    /// Preferred local UVC preview device name, if saved.
+    pub preview_device: Option<String>,
+    /// Preferred preview resolution `(width, height)`, if saved.
+    pub preview_resolution: Option<(u32, u32)>,
+}
+
 /// Complete live state snapshot observed by GPUI and used to hydrate newly connected WS clients.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSnapshot {
-    /// Configured camera IP address, if any.
+    /// Currently selected active camera profile UUID.
+    pub active_camera_id: Uuid,
+    /// Summaries of all configured camera profiles in display order.
+    pub cameras: Vec<CameraSummary>,
+    /// Configured IP address of the active camera, if any.
     pub camera_ip: Option<IpAddr>,
     /// Actual bound loopback WebSocket address (`127.0.0.1:<port>`).
     pub api_addr: SocketAddr,
@@ -55,13 +82,13 @@ pub struct AppSnapshot {
     pub ws_clients: usize,
     /// Ordered list of saved shots.
     pub shots: Vec<Shot>,
-    /// Configured post-wake boot shot UUID, if any.
+    /// Configured post-wake boot shot UUID for the active camera, if any.
     pub boot_shot_id: Option<Uuid>,
     /// Currently active/recalled shot UUID, if any.
     pub active_shot_id: Option<Uuid>,
     /// Most recent shot recall summary, if any.
     pub last_recall: Option<RecallSummary>,
-    /// Latest live camera status and telemetry.
+    /// Latest live camera status and telemetry for the active camera.
     pub status: CameraStatusPayload,
     /// Whether motion or a power transition is currently active.
     pub moving: bool,
@@ -103,18 +130,51 @@ pub enum BackendRequest {
     },
     /// Stop jog only if `caller_id` currently owns the active jog session (used on WS/gamepad disconnect).
     StopJogIfOwner { caller_id: u64 },
-    /// Configure and connect (or reconnect) to a camera IP address.
+    /// Configure and connect (or reconnect) the active camera to an IP address.
     ConnectCamera { ip: IpAddr },
-    /// Disconnect from the current camera without changing saved IP (disables auto-reconnect until Connect/Wake).
+    /// Disconnect from the active camera without changing saved IP (disables auto-reconnect until Connect/Wake).
     DisconnectCamera,
+    /// Switch the currently selected active camera profile.
+    SelectCamera { id: Uuid },
+    /// Add a new camera profile, select it, and optionally connect immediately.
+    AddCamera { name: String, ip: Option<IpAddr> },
+    /// Update a camera profile's name and/or IP address.
+    UpdateCamera {
+        id: Uuid,
+        name: String,
+        ip: Option<IpAddr>,
+    },
+    /// Remove a camera profile (never removes the final remaining camera).
+    RemoveCamera { id: Uuid },
+    /// Save a shot for the active camera, optionally linking all other currently connected cameras.
+    SaveLinkedShot {
+        name: String,
+        include_image_settings: bool,
+        link_all_connected: bool,
+    },
+    /// Capture the active camera's current pose and link/update it on an existing shot.
+    LinkActiveCameraToShot {
+        shot_id: Uuid,
+        include_image_settings: bool,
+    },
+    /// Remove a linked camera pose from an existing shot.
+    UnlinkCameraFromShot { shot_id: Uuid, camera_id: Uuid },
     /// Refresh full camera status & image settings immediately.
     RefreshNow,
-    /// Update motion/config flags and persist to `config.toml`.
+    /// Update motion/config flags for the active camera and persist to `config.toml`.
     UpdateMotionConfig {
         default_speed: u8,
         inverted_mount: bool,
         singularity_arc_enabled: bool,
         roll_encoder_trim_enabled: bool,
+    },
+    /// Persist desktop color theme preference (`dark` or `light`).
+    SetTheme { theme: AppTheme },
+    /// Persist preferred live preview UVC device and resolution for a camera profile.
+    SetPreviewPrefs {
+        camera_id: Uuid,
+        device: Option<String>,
+        resolution: Option<(u32, u32)>,
     },
     /// Clear the UI feedback banner.
     ClearBanner,
@@ -345,7 +405,7 @@ impl BackendHandle {
         let _ = self.tx.send(BackendRequest::StopJogIfOwner { caller_id });
     }
 
-    /// Connect to `ip` and persist it in `config.toml`.
+    /// Connect the active camera to `ip` and persist it in `config.toml`.
     pub fn connect_camera(&self, ip: IpAddr) {
         let _ = self.tx.send(BackendRequest::ConnectCamera { ip });
     }
@@ -353,6 +413,81 @@ impl BackendHandle {
     /// Disconnect the active camera transports and disable auto-reconnect until reconnected.
     pub fn disconnect_camera(&self) {
         let _ = self.tx.send(BackendRequest::DisconnectCamera);
+    }
+
+    /// Switch the selected active camera profile.
+    pub fn select_camera(&self, id: Uuid) {
+        let _ = self.tx.send(BackendRequest::SelectCamera { id });
+    }
+
+    /// Add a new camera profile and switch to it.
+    pub fn add_camera(&self, name: impl Into<String>, ip: Option<IpAddr>) {
+        let _ = self.tx.send(BackendRequest::AddCamera {
+            name: name.into(),
+            ip,
+        });
+    }
+
+    /// Update a camera profile's name and/or IP address.
+    pub fn update_camera(&self, id: Uuid, name: impl Into<String>, ip: Option<IpAddr>) {
+        let _ = self.tx.send(BackendRequest::UpdateCamera {
+            id,
+            name: name.into(),
+            ip,
+        });
+    }
+
+    /// Remove a camera profile (when more than one exists).
+    pub fn remove_camera(&self, id: Uuid) {
+        let _ = self.tx.send(BackendRequest::RemoveCamera { id });
+    }
+
+    /// Save a shot for the active camera, optionally linking all other connected cameras.
+    pub fn save_linked_shot(
+        &self,
+        name: impl Into<String>,
+        include_image_settings: bool,
+        link_all_connected: bool,
+    ) {
+        let _ = self.tx.send(BackendRequest::SaveLinkedShot {
+            name: name.into(),
+            include_image_settings,
+            link_all_connected,
+        });
+    }
+
+    /// Capture the active camera's current pose and link it to an existing shot.
+    pub fn link_active_camera_to_shot(&self, shot_id: Uuid, include_image_settings: bool) {
+        let _ = self.tx.send(BackendRequest::LinkActiveCameraToShot {
+            shot_id,
+            include_image_settings,
+        });
+    }
+
+    /// Remove a linked camera pose from an existing shot.
+    pub fn unlink_camera_from_shot(&self, shot_id: Uuid, camera_id: Uuid) {
+        let _ = self
+            .tx
+            .send(BackendRequest::UnlinkCameraFromShot { shot_id, camera_id });
+    }
+
+    /// Persist preferred desktop theme (`dark` or `light`).
+    pub fn set_theme(&self, theme: AppTheme) {
+        let _ = self.tx.send(BackendRequest::SetTheme { theme });
+    }
+
+    /// Persist preferred live preview UVC device and resolution for `camera_id`.
+    pub fn set_preview_prefs(
+        &self,
+        camera_id: Uuid,
+        device: Option<String>,
+        resolution: Option<(u32, u32)>,
+    ) {
+        let _ = self.tx.send(BackendRequest::SetPreviewPrefs {
+            camera_id,
+            device,
+            resolution,
+        });
     }
 
     /// Trigger an immediate status + image settings refresh.
@@ -398,7 +533,8 @@ pub struct BackendRuntime {
 impl BackendRuntime {
     /// Spawn the Tokio backend thread, bind the loopback `127.0.0.1` WebSocket server,
     /// and start polling/serving immediately.
-    pub fn start(config: Config, config_path: PathBuf, store: ShotStore) -> Result<Self> {
+    pub fn start(mut config: Config, config_path: PathBuf, store: ShotStore) -> Result<Self> {
+        let active_camera_id = config.ensure_cameras();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<BackendHandle>>(1);
 
         let thread = std::thread::Builder::new()
@@ -432,7 +568,25 @@ impl BackendRuntime {
                     let ws_clients = Arc::new(AtomicUsize::new(0));
 
                     let initial_shots: Vec<Shot> = store.shots().iter().map(shot_to_wire).collect();
+                    let initial_statuses: HashMap<Uuid, CameraStatusPayload> = config
+                        .cameras
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.id,
+                                CameraStatusPayload {
+                                    connected: false,
+                                    power_state: PowerState::Unreachable,
+                                    axis_lock: AxisLock::Free,
+                                    ..CameraStatusPayload::default()
+                                },
+                            )
+                        })
+                        .collect();
+                    let initial_summaries = build_camera_summaries(&config, &initial_statuses);
                     let initial_snapshot = AppSnapshot {
+                        active_camera_id,
+                        cameras: initial_summaries,
                         camera_ip: config.camera_ip,
                         api_addr,
                         ws_clients: 0,
@@ -474,6 +628,7 @@ impl BackendRuntime {
                         config,
                         config_path,
                         store,
+                        initial_statuses,
                         snapshot_tx,
                         events_tx,
                         Arc::clone(&ws_clients),
@@ -533,6 +688,22 @@ struct CallerJogState {
     pending_jogs: usize,
 }
 
+/// RAII guard that releases reserved camera IDs from `busy_cameras` when blocking motion ends.
+struct BusyCameraGuard<'a> {
+    busy_cameras: &'a std::sync::Mutex<HashSet<Uuid>>,
+    reserved: Vec<Uuid>,
+}
+
+impl Drop for BusyCameraGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.busy_cameras.lock() {
+            for id in &self.reserved {
+                guard.remove(id);
+            }
+        }
+    }
+}
+
 /// Decrements a caller's `pending_jogs` count when a queued jog task finishes (even on panic/cancel).
 struct PendingJogGuard {
     engine: Arc<BackendEngine>,
@@ -554,14 +725,40 @@ struct ProtocolIntake {
     expected_gamepad_gate: Option<u64>,
 }
 
+fn build_camera_summaries(
+    cfg: &Config,
+    statuses: &HashMap<Uuid, CameraStatusPayload>,
+) -> Vec<CameraSummary> {
+    cfg.cameras
+        .iter()
+        .map(|cam| {
+            let st = statuses.get(&cam.id);
+            CameraSummary {
+                id: cam.id,
+                name: cam.name.clone(),
+                ip: cam.ip,
+                connected: st.is_some_and(|s| s.connected),
+                power_state: st.map(|s| s.power_state).unwrap_or(PowerState::Unreachable),
+                camera_name: st.and_then(|s| s.camera_name.clone()),
+                preview_device: cam.preview_device.clone(),
+                preview_resolution: cam.preview_resolution,
+            }
+        })
+        .collect()
+}
+
 struct BackendEngine {
     config: Mutex<Config>,
     config_path: PathBuf,
     store: Mutex<ShotStore>,
-    /// Serializes connect / disconnect transitions so handles can never split across two cameras.
+    /// Serializes connect / disconnect transitions so handles can never split across two connections.
     connect_lock: Mutex<()>,
-    connect_gen: AtomicU64,
-    camera: Mutex<Option<ActiveCamera>>,
+    /// Per-camera connect generation counters so concurrent reconnects on different cameras don't collide.
+    connect_gens: std::sync::Mutex<HashMap<Uuid, u64>>,
+    /// Active live connections keyed by `CameraProfile.id`.
+    cameras: Mutex<HashMap<Uuid, ActiveCamera>>,
+    /// Latest live camera status keyed by `CameraProfile.id`.
+    camera_statuses: std::sync::Mutex<HashMap<Uuid, CameraStatusPayload>>,
     /// Serializes ordered Jog / Stop operations so a stale jog can never execute after Stop or release.
     jog_serial_lock: Mutex<()>,
     /// Incremented synchronously on Stop, zero-jog, Disconnect, or Shutdown to invalidate queued jogs.
@@ -574,13 +771,19 @@ struct BackendEngine {
     /// Caller epoch of the jog that currently owns `jog_owner` (prevents a stale stop task from
     /// halting a newer jog started by the same caller after the stop was enqueued).
     jog_owner_epoch: AtomicU64,
+    /// Camera profile UUID currently owned by the active jog session (prevents background camera
+    /// reconnects from clearing the active camera's jog ownership).
+    jog_owner_camera: std::sync::Mutex<Option<Uuid>>,
+    /// Cameras reserved by an in-flight blocking motion (`RecallShot`, `SetPanTilt`, etc.) so
+    /// continuous jog heartbeats cannot restart motion between stop, AI preflight, and VISCA move.
+    busy_cameras: std::sync::Mutex<HashSet<Uuid>>,
     /// Shared gamepad enablement/focus gate validated at dispatch and under `jog_serial_lock`.
     gamepad_gate: Arc<GamepadGate>,
-    /// Prevents auto-reconnect polling after an explicit user `DisconnectCamera`.
-    user_disconnected: AtomicBool,
+    /// Cameras explicitly disconnected by the user (auto-reconnect polling stays paused until Connect/Wake).
+    user_disconnected: std::sync::Mutex<HashSet<Uuid>>,
     /// Rejects new jogs and commits during teardown.
     shutting_down: AtomicBool,
-    /// Prevents 1 s poll ticks from stacking up when the camera is slow or unreachable.
+    /// Prevents 1 s poll ticks from stacking up when cameras are slow or unreachable.
     poll_in_flight: AtomicBool,
     snapshot_tx: watch::Sender<AppSnapshot>,
     events_tx: broadcast::Sender<ServerMessage>,
@@ -591,10 +794,12 @@ struct BackendEngine {
 const NO_JOG_OWNER: u64 = u64::MAX;
 
 impl BackendEngine {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         config: Config,
         config_path: PathBuf,
         store: ShotStore,
+        initial_statuses: HashMap<Uuid, CameraStatusPayload>,
         snapshot_tx: watch::Sender<AppSnapshot>,
         events_tx: broadcast::Sender<ServerMessage>,
         ws_clients: Arc<AtomicUsize>,
@@ -605,15 +810,18 @@ impl BackendEngine {
             config_path,
             store: Mutex::new(store),
             connect_lock: Mutex::new(()),
-            connect_gen: AtomicU64::new(0),
-            camera: Mutex::new(None),
+            connect_gens: std::sync::Mutex::new(HashMap::new()),
+            cameras: Mutex::new(HashMap::new()),
+            camera_statuses: std::sync::Mutex::new(initial_statuses),
             jog_serial_lock: Mutex::new(()),
             jog_epoch: AtomicU64::new(0),
             caller_jog_states: std::sync::Mutex::new(HashMap::new()),
             jog_owner: AtomicU64::new(NO_JOG_OWNER),
             jog_owner_epoch: AtomicU64::new(0),
+            jog_owner_camera: std::sync::Mutex::new(None),
+            busy_cameras: std::sync::Mutex::new(HashSet::new()),
             gamepad_gate,
-            user_disconnected: AtomicBool::new(false),
+            user_disconnected: std::sync::Mutex::new(HashSet::new()),
             shutting_down: AtomicBool::new(false),
             poll_in_flight: AtomicBool::new(false),
             snapshot_tx,
@@ -621,6 +829,116 @@ impl BackendEngine {
             ws_clients,
             banner_seq: AtomicU64::new(1),
         }
+    }
+
+    fn active_camera_id(&self) -> Uuid {
+        self.snapshot_tx.borrow().active_camera_id
+    }
+
+    fn set_jog_owner_camera(&self, camera_id: Option<Uuid>) {
+        if let Ok(mut guard) = self.jog_owner_camera.lock() {
+            *guard = camera_id;
+        }
+    }
+
+    fn jog_owner_camera(&self) -> Option<Uuid> {
+        self.jog_owner_camera.lock().ok().and_then(|g| *g)
+    }
+
+    fn is_camera_busy(&self, camera_id: Uuid) -> bool {
+        self.busy_cameras
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&camera_id))
+    }
+
+    /// Reserve `camera_ids` against concurrent blocking motion and jog restarts until dropped.
+    fn reserve_busy_cameras(
+        &self,
+        camera_ids: &[Uuid],
+    ) -> std::result::Result<BusyCameraGuard<'_>, CommandError> {
+        let mut guard = self
+            .busy_cameras
+            .lock()
+            .map_err(|_| CommandError::new(ErrorCode::Internal, "busy camera lock poisoned"))?;
+        for &id in camera_ids {
+            if guard.contains(&id) {
+                return Err(CommandError::new(
+                    ErrorCode::Busy,
+                    "another blocking motion is already in progress on this camera",
+                ));
+            }
+        }
+        let mut reserved = Vec::with_capacity(camera_ids.len());
+        for &id in camera_ids {
+            if guard.insert(id) {
+                reserved.push(id);
+            }
+        }
+        Ok(BusyCameraGuard {
+            busy_cameras: &self.busy_cameras,
+            reserved,
+        })
+    }
+
+    fn next_connect_gen(&self, camera_id: Uuid) -> u64 {
+        if let Ok(mut map) = self.connect_gens.lock() {
+            let entry = map.entry(camera_id).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        } else {
+            0
+        }
+    }
+
+    fn current_connect_gen(&self, camera_id: Uuid) -> u64 {
+        self.connect_gens
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&camera_id).copied())
+            .unwrap_or(0)
+    }
+
+    fn set_user_disconnected(&self, camera_id: Uuid, disconnected: bool) {
+        if let Ok(mut set) = self.user_disconnected.lock() {
+            if disconnected {
+                set.insert(camera_id);
+            } else {
+                set.remove(&camera_id);
+            }
+        }
+    }
+
+    fn is_user_disconnected(&self, camera_id: Uuid) -> bool {
+        self.user_disconnected
+            .lock()
+            .ok()
+            .is_some_and(|set| set.contains(&camera_id))
+    }
+
+    fn sync_config_to_snapshot(&self, cfg: &Config) {
+        let active_id = cfg
+            .active_camera_id
+            .unwrap_or_else(|| self.active_camera_id());
+        let (summaries, active_status) = if let Ok(statuses) = self.camera_statuses.lock() {
+            (
+                build_camera_summaries(cfg, &statuses),
+                statuses.get(&active_id).cloned().unwrap_or_default(),
+            )
+        } else {
+            (
+                build_camera_summaries(cfg, &HashMap::new()),
+                CameraStatusPayload::default(),
+            )
+        };
+        self.snapshot_tx.send_modify(|s| {
+            s.active_camera_id = active_id;
+            s.cameras = summaries;
+            s.camera_ip = cfg.camera_ip;
+            s.boot_shot_id = cfg.boot_shot_id;
+            s.config = cfg.clone();
+            s.status = active_status;
+        });
     }
 
     fn set_banner(&self, is_error: bool, text: impl Into<String>) {
@@ -673,40 +991,80 @@ impl BackendEngine {
         self.broadcast(Event::ActiveShot { id, recall });
     }
 
-    fn publish_status(&self, mutator: impl FnOnce(&mut CameraStatusPayload)) {
-        let mut updated = None;
+    fn publish_status_for(&self, camera_id: Uuid, mutator: impl FnOnce(&mut CameraStatusPayload)) {
+        let updated_status = if let Ok(mut map) = self.camera_statuses.lock() {
+            let entry = map.entry(camera_id).or_default();
+            let before = entry.clone();
+            mutator(entry);
+            if *entry != before {
+                Some(entry.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(new_status) = updated_status else {
+            return;
+        };
+
+        let is_active = self.active_camera_id() == camera_id;
+        let summaries = if let Ok(statuses) = self.camera_statuses.lock() {
+            let cfg = self.snapshot_tx.borrow().config.clone();
+            Some(build_camera_summaries(&cfg, &statuses))
+        } else {
+            None
+        };
+
         self.snapshot_tx.send_modify(|s| {
-            let before = s.status.clone();
-            mutator(&mut s.status);
             s.ws_clients = self.ws_clients.load(Ordering::Relaxed);
-            if s.status != before {
-                updated = Some(s.status.clone());
+            if let Some(sums) = summaries {
+                s.cameras = sums;
+            }
+            if is_active {
+                s.status = new_status.clone();
             }
         });
-        if let Some(status) = updated {
-            self.broadcast(Event::CameraStatus(Box::new(status)));
+        if is_active {
+            self.broadcast(Event::CameraStatus(Box::new(new_status)));
         }
+    }
+
+    fn publish_status(&self, mutator: impl FnOnce(&mut CameraStatusPayload)) {
+        let active_id = self.active_camera_id();
+        self.publish_status_for(active_id, mutator);
     }
 
     /// Reconcile `moving` when the `JogSession` deadman watchdog auto-stopped the gimbal.
     async fn reconcile_jog_moving(&self) {
         let is_jog_moving = {
-            let guard = self.camera.lock().await;
-            guard.as_ref().is_some_and(|c| c.jog.is_moving())
+            let guard = self.cameras.lock().await;
+            guard.values().any(|c| c.jog.is_moving())
         };
         if !is_jog_moving && self.snapshot_tx.borrow().moving_reason == Some(MotionReason::Jog) {
             self.jog_owner.store(NO_JOG_OWNER, Ordering::Release);
+            self.set_jog_owner_camera(None);
             self.set_moving(false, None);
         }
     }
 
-    async fn disconnect_camera_inner(&self, clear_banner: bool) {
-        // Invalidate any pending jogs first and wait for in-flight jog serialization to finish.
-        self.jog_epoch.fetch_add(1, Ordering::AcqRel);
-        self.jog_owner.store(NO_JOG_OWNER, Ordering::Release);
-        let _jog_guard = self.jog_serial_lock.lock().await;
+    async fn disconnect_camera_inner(&self, camera_id: Uuid, clear_banner: bool) {
+        // Only invalidate global jog ownership when disconnecting the camera that is actually
+        // being jogged; background reconnects on other cameras must not swallow active jog stops.
+        let affects_active_jog = self.jog_owner_camera() == Some(camera_id);
+        if affects_active_jog {
+            self.jog_epoch.fetch_add(1, Ordering::AcqRel);
+            self.jog_owner.store(NO_JOG_OWNER, Ordering::Release);
+            self.set_jog_owner_camera(None);
+        }
+        let _jog_guard = if affects_active_jog {
+            Some(self.jog_serial_lock.lock().await)
+        } else {
+            None
+        };
 
-        let old = self.camera.lock().await.take();
+        let old = self.cameras.lock().await.remove(&camera_id);
         if let Some(active) = old {
             // Stop via the jog worker first, then always issue direct fallback stop if needed.
             let stop_err = active.jog.stop().await.err();
@@ -717,8 +1075,10 @@ impl BackendEngine {
                 let _ = active.controller.stop_motion().await;
             }
         }
-        self.set_moving(false, None);
-        self.publish_status(|st| {
+        if affects_active_jog && self.active_camera_id() == camera_id {
+            self.set_moving(false, None);
+        }
+        self.publish_status_for(camera_id, |st| {
             st.connected = false;
             st.power_state = PowerState::Unreachable;
             st.camera_name = None;
@@ -737,48 +1097,66 @@ impl BackendEngine {
         }
     }
 
-    async fn disconnect_camera(&self, mark_user_disconnected: bool, clear_banner: bool) {
+    async fn disconnect_camera(
+        &self,
+        camera_id: Uuid,
+        mark_user_disconnected: bool,
+        clear_banner: bool,
+    ) {
         if mark_user_disconnected {
-            self.user_disconnected.store(true, Ordering::Release);
+            self.set_user_disconnected(camera_id, true);
         }
-        self.connect_gen.fetch_add(1, Ordering::AcqRel);
+        let _ = self.next_connect_gen(camera_id);
         let _connect_guard = self.connect_lock.lock().await;
-        self.disconnect_camera_inner(clear_banner).await;
+        self.disconnect_camera_inner(camera_id, clear_banner).await;
     }
 
-    async fn try_connect(&self, ip: IpAddr, announce: bool) {
+    async fn disconnect_all_cameras(&self) {
+        // Hold `connect_lock` after `shutting_down` is set so no in-flight `try_connect`
+        // can commit a new camera after we drain the map.
+        let _connect_guard = self.connect_lock.lock().await;
+        let ids: Vec<Uuid> = self.cameras.lock().await.keys().copied().collect();
+        for id in ids {
+            let _ = self.next_connect_gen(id);
+            self.disconnect_camera_inner(id, false).await;
+        }
+    }
+
+    async fn try_connect(&self, camera_id: Uuid, ip: IpAddr, announce: bool) {
         if self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let my_gen = self.connect_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let my_gen = self.next_connect_gen(camera_id);
         let _connect_guard = self.connect_lock.lock().await;
 
         // Abort if superseded by a newer connect/disconnect or shutdown while waiting for lock.
         if self.shutting_down.load(Ordering::Acquire)
-            || self.connect_gen.load(Ordering::Acquire) != my_gen
+            || self.current_connect_gen(camera_id) != my_gen
         {
             return;
         }
 
-        self.disconnect_camera_inner(false).await;
+        self.disconnect_camera_inner(camera_id, false).await;
 
         let http = match HttpClient::new(ip) {
             Ok(h) => h,
             Err(err) => {
-                self.set_banner(true, format!("Camera HTTP init failed: {err}"));
+                if announce {
+                    self.set_banner(true, format!("Camera HTTP init failed: {err}"));
+                }
                 return;
             }
         };
 
         let power = http.probe_power_state().await;
         if self.shutting_down.load(Ordering::Acquire)
-            || self.connect_gen.load(Ordering::Acquire) != my_gen
+            || self.current_connect_gen(camera_id) != my_gen
         {
             return;
         }
         match power {
             CorePower::Hibernating => {
-                self.publish_status(|st| {
+                self.publish_status_for(camera_id, |st| {
                     st.connected = false;
                     st.power_state = PowerState::Hibernating;
                 });
@@ -788,12 +1166,12 @@ impl BackendEngine {
                 return;
             }
             CorePower::Unreachable => {
-                self.publish_status(|st| {
+                self.publish_status_for(camera_id, |st| {
                     st.connected = false;
                     st.power_state = PowerState::Unreachable;
                 });
                 if announce {
-                    self.set_banner(true, format!("Camera at {ip} is unreachable"));
+                    self.set_banner(true, format_unreachable_hint(ip));
                 }
                 return;
             }
@@ -803,7 +1181,7 @@ impl BackendEngine {
         let controller = match CameraController::connect(ip).await {
             Ok(c) => Arc::new(c),
             Err(err) => {
-                self.publish_status(|st| {
+                self.publish_status_for(camera_id, |st| {
                     st.connected = false;
                     st.power_state = PowerState::Unreachable;
                 });
@@ -822,31 +1200,38 @@ impl BackendEngine {
             .map(|d| d.device_name);
 
         if self.shutting_down.load(Ordering::Acquire)
-            || self.connect_gen.load(Ordering::Acquire) != my_gen
+            || self.current_connect_gen(camera_id) != my_gen
         {
             return;
         }
 
-        let cfg = self.config.lock().await.clone();
-        let mapping = JogMapping::from_config(&cfg);
+        let mapping = {
+            let cfg = self.config.lock().await;
+            cfg.camera_by_id(camera_id)
+                .map(JogMapping::from_camera_profile)
+                .unwrap_or_else(|| JogMapping::from_config(&cfg))
+        };
         let jog = Arc::new(controller.jog_session(mapping));
         let watcher = StatusWatcher::spawn(ip);
 
         // Commit controller + jog + watcher atomically under connect_lock.
-        *self.camera.lock().await = Some(ActiveCamera {
-            controller,
-            jog,
-            watcher,
-        });
+        self.cameras.lock().await.insert(
+            camera_id,
+            ActiveCamera {
+                controller,
+                jog,
+                watcher,
+            },
+        );
 
-        self.publish_status(|st| {
+        self.publish_status_for(camera_id, |st| {
             st.connected = true;
             st.power_state = PowerState::Awake;
             st.camera_name = device_name.clone();
         });
 
         drop(_connect_guard);
-        Box::pin(self.poll_camera_once(true)).await;
+        Box::pin(self.poll_camera_by_id(camera_id, true)).await;
         if announce {
             let label = device_name.unwrap_or_else(|| ip.to_string());
             self.set_banner(false, format!("Connected to {label}"));
@@ -872,29 +1257,72 @@ impl BackendEngine {
         }
         let _guard = PollGuard(&self.poll_in_flight);
 
-        let snapshot_ip = self.snapshot_tx.borrow().camera_ip;
+        let camera_ids: Vec<Uuid> = self
+            .snapshot_tx
+            .borrow()
+            .config
+            .cameras
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        let active_id = self.active_camera_id();
+        // Poll all configured cameras concurrently so one unreachable camera cannot stall the active one.
+        let polls = camera_ids.into_iter().map(|cam_id| {
+            let want_image = fetch_image && cam_id == active_id;
+            async move {
+                Box::pin(self.poll_camera_by_id(cam_id, want_image)).await;
+            }
+        });
+        let _ = join_all(polls).await;
+    }
+
+    async fn poll_camera_by_id(&self, camera_id: Uuid, fetch_image: bool) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let gen_before = self.current_connect_gen(camera_id);
+        let is_active = self.active_camera_id() == camera_id;
+        let configured_ip = self
+            .snapshot_tx
+            .borrow()
+            .config
+            .camera_by_id(camera_id)
+            .and_then(|c| c.ip);
         let active_parts = {
-            let guard = self.camera.lock().await;
+            let guard = self.cameras.lock().await;
             guard
-                .as_ref()
+                .get(&camera_id)
                 .map(|c| (Arc::clone(&c.controller), c.watcher.latest()))
         };
 
         let Some((controller, ws_snap)) = active_parts else {
-            // Do not silently reconnect after an explicit user disconnect.
-            if self.user_disconnected.load(Ordering::Acquire) {
+            if self.is_user_disconnected(camera_id) {
                 return;
             }
-            if let Some(ip) = snapshot_ip
+            if let Some(ip) = configured_ip
                 && let Ok(http) = HttpClient::new(ip)
             {
                 let power = http.probe_power_state().await;
+                // Re-validate generation, profile IP, and manual disconnect flag after the async probe
+                // so a stale poll can never reconnect a disconnected, edited, or removed camera.
+                let still_valid = !self.shutting_down.load(Ordering::Acquire)
+                    && !self.is_user_disconnected(camera_id)
+                    && self.current_connect_gen(camera_id) == gen_before
+                    && self
+                        .snapshot_tx
+                        .borrow()
+                        .config
+                        .camera_by_id(camera_id)
+                        .and_then(|c| c.ip)
+                        == Some(ip);
+                if !still_valid {
+                    return;
+                }
                 if power == CorePower::Awake {
-                    drop(_guard);
-                    self.try_connect(ip, false).await;
+                    self.try_connect(camera_id, ip, false).await;
                 } else {
                     let wire_power = power_state_to_wire(power);
-                    self.publish_status(|st| {
+                    self.publish_status_for(camera_id, |st| {
                         st.connected = false;
                         st.power_state = wire_power;
                     });
@@ -903,18 +1331,25 @@ impl BackendEngine {
             return;
         };
 
-        let moving_reason = self.snapshot_tx.borrow().moving_reason;
+        let moving_reason = if is_active {
+            self.snapshot_tx.borrow().moving_reason
+        } else {
+            None
+        };
         let is_jogging = moving_reason == Some(MotionReason::Jog);
         // Skip full polling during blocking recalls/nudges/wake/sleep, but keep telemetry live during jogs.
-        if moving_reason.is_some() && !is_jogging {
+        if (moving_reason.is_some() && !is_jogging) || self.is_camera_busy(camera_id) {
             return;
         }
 
         if !is_jogging {
             let power = controller.http().probe_power_state().await;
+            if self.current_connect_gen(camera_id) != gen_before {
+                return;
+            }
             if power != CorePower::Awake {
-                self.disconnect_camera(false, false).await;
-                self.publish_status(|st| {
+                self.disconnect_camera(camera_id, false, false).await;
+                self.publish_status_for(camera_id, |st| {
                     st.connected = false;
                     st.power_state = power_state_to_wire(power);
                 });
@@ -935,19 +1370,31 @@ impl BackendEngine {
             .await
             .ok()
             .map(|t| telemetry_to_wire(&t));
-        let image =
-            if !is_jogging && (fetch_image || self.snapshot_tx.borrow().status.image.is_none()) {
-                controller
-                    .http()
-                    .get_image()
-                    .await
-                    .ok()
-                    .map(|img| image_to_wire(&img))
-            } else {
-                None
-            };
+        let needs_image = self
+            .camera_statuses
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&camera_id).map(|s| s.image.is_none()))
+            .unwrap_or(true);
+        let image = if is_active && !is_jogging && (fetch_image || needs_image) {
+            controller
+                .http()
+                .get_image()
+                .await
+                .ok()
+                .map(|img| image_to_wire(&img))
+        } else {
+            None
+        };
 
-        self.publish_status(|st| {
+        // Guard against publishing stale poll telemetry after a disconnect or camera removal.
+        if self.shutting_down.load(Ordering::Acquire)
+            || self.current_connect_gen(camera_id) != gen_before
+        {
+            return;
+        }
+
+        self.publish_status_for(camera_id, |st| {
             st.connected = true;
             st.power_state = PowerState::Awake;
             if let Some(pt) = pan_tilt {
@@ -994,14 +1441,20 @@ impl BackendEngine {
         });
     }
 
-    async fn active_parts(
+    async fn parts_for_camera(
         &self,
+        camera_id: Uuid,
     ) -> std::result::Result<(Arc<CameraController>, Arc<JogSession>), CommandError> {
-        let guard = self.camera.lock().await;
-        if let Some(active) = guard.as_ref() {
+        let guard = self.cameras.lock().await;
+        if let Some(active) = guard.get(&camera_id) {
             return Ok((Arc::clone(&active.controller), Arc::clone(&active.jog)));
         }
-        let power = self.snapshot_tx.borrow().status.power_state;
+        let power = self
+            .camera_statuses
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&camera_id).map(|s| s.power_state))
+            .unwrap_or(PowerState::Unreachable);
         if power == PowerState::Hibernating {
             Err(CommandError::new(
                 ErrorCode::CameraHibernating,
@@ -1015,21 +1468,28 @@ impl BackendEngine {
         }
     }
 
+    async fn active_parts(
+        &self,
+    ) -> std::result::Result<(Arc<CameraController>, Arc<JogSession>), CommandError> {
+        self.parts_for_camera(self.active_camera_id()).await
+    }
+
     async fn active_controller(&self) -> std::result::Result<Arc<CameraController>, CommandError> {
         self.active_parts().await.map(|(ctrl, _)| ctrl)
     }
 
-    /// Ensure firmware AI tracking is off before manual motion; fails closed if tracking is
-    /// active or unknown and disabling it fails.
-    async fn ensure_ai_tracking_disabled(
+    /// Ensure firmware AI tracking is off on `camera_id` before manual motion; fails closed if
+    /// tracking is active or unknown and disabling it fails.
+    async fn ensure_ai_tracking_disabled_for(
         &self,
+        camera_id: Uuid,
         controller: &CameraController,
     ) -> std::result::Result<(), CommandError> {
         let already_none = self
-            .snapshot_tx
-            .borrow()
-            .status
-            .ai_mode
+            .camera_statuses
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&camera_id).and_then(|s| s.ai_mode.clone()))
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("none"));
         if already_none {
@@ -1041,8 +1501,16 @@ impl BackendEngine {
                 format!("failed to disable AI tracking before manual motion: {err}"),
             )
         })?;
-        self.publish_status(|st| st.ai_mode = Some("none".to_owned()));
+        self.publish_status_for(camera_id, |st| st.ai_mode = Some("none".to_owned()));
         Ok(())
+    }
+
+    async fn ensure_ai_tracking_disabled(
+        &self,
+        controller: &CameraController,
+    ) -> std::result::Result<(), CommandError> {
+        self.ensure_ai_tracking_disabled_for(self.active_camera_id(), controller)
+            .await
     }
 
     fn caller_stop_epoch(&self, caller_id: u64) -> u64 {
@@ -1095,8 +1563,12 @@ impl BackendEngine {
         // Invalidate any stale jogs immediately before acquiring the jog lock.
         self.jog_epoch.fetch_add(1, Ordering::AcqRel);
         self.jog_owner.store(NO_JOG_OWNER, Ordering::Release);
+        let priority_cam = self
+            .jog_owner_camera()
+            .unwrap_or_else(|| self.active_camera_id());
+        self.set_jog_owner_camera(None);
         let _jog_guard = self.jog_serial_lock.lock().await;
-        self.stop_active_camera_locked().await
+        self.stop_active_camera_locked(Some(priority_cam)).await
     }
 
     /// Stop active jog only if `caller_id` owns a jog started before `stop_epoch`, serialized
@@ -1110,26 +1582,56 @@ impl BackendEngine {
         if self.jog_owner_epoch.load(Ordering::Acquire) >= stop_epoch {
             return;
         }
+        let priority_cam = self
+            .jog_owner_camera()
+            .unwrap_or_else(|| self.active_camera_id());
         self.jog_owner.store(NO_JOG_OWNER, Ordering::Release);
-        let _ = self.stop_active_camera_locked().await;
+        self.set_jog_owner_camera(None);
+        let _ = self.stop_active_camera_locked(Some(priority_cam)).await;
     }
 
-    async fn stop_active_camera_locked(&self) -> std::result::Result<(), CommandError> {
-        let parts = {
-            let guard = self.camera.lock().await;
-            guard
-                .as_ref()
-                .map(|c| (Arc::clone(&c.controller), Arc::clone(&c.jog)))
+    async fn stop_active_camera_locked(
+        &self,
+        priority_camera: Option<Uuid>,
+    ) -> std::result::Result<(), CommandError> {
+        let (priority_parts, other_parts) = {
+            let guard = self.cameras.lock().await;
+            let prio = priority_camera.and_then(|id| {
+                guard
+                    .get(&id)
+                    .map(|c| (Arc::clone(&c.controller), Arc::clone(&c.jog)))
+            });
+            let others: Vec<(Arc<CameraController>, Arc<JogSession>)> = guard
+                .iter()
+                .filter(|(id, _)| Some(**id) != priority_camera)
+                .map(|(_, c)| (Arc::clone(&c.controller), Arc::clone(&c.jog)))
+                .collect();
+            (prio, others)
         };
-        let mut first_err: Option<CommandError> = None;
-        if let Some((controller, jog)) = parts {
+
+        let stop_one = |(controller, jog): (Arc<CameraController>, Arc<JogSession>)| async move {
+            let mut err_out: Option<CommandError> = None;
             if let Err(err) = jog.stop().await {
-                first_err = Some(CommandError::new(core_error_to_code(&err), err.to_string()));
+                err_out = Some(CommandError::new(core_error_to_code(&err), err.to_string()));
             }
             if let Err(err) = controller.stop_motion().await
-                && first_err.is_none()
+                && err_out.is_none()
             {
-                first_err = Some(CommandError::new(core_error_to_code(&err), err.to_string()));
+                err_out = Some(CommandError::new(core_error_to_code(&err), err.to_string()));
+            }
+            err_out
+        };
+
+        let mut first_err: Option<CommandError> = None;
+        // Stop the active / jogging camera first so an unreachable background camera never delays it.
+        if let Some(parts) = priority_parts {
+            first_err = stop_one(parts).await;
+        }
+        if !other_parts.is_empty() {
+            for err in join_all(other_parts.into_iter().map(stop_one)).await {
+                if first_err.is_none() && err.is_some() {
+                    first_err = err;
+                }
             }
         }
         if self.snapshot_tx.borrow().moving_reason == Some(MotionReason::Jog) {
@@ -1242,12 +1744,23 @@ impl BackendEngine {
                     return Ok(None);
                 }
 
+                let jog_cam_id = self.active_camera_id();
+                if self.is_camera_busy(jog_cam_id) {
+                    return Err(CommandError::new(
+                        ErrorCode::Busy,
+                        "cannot jog while blocking motion is reserved on this camera",
+                    ));
+                }
+
                 let lock = axis_lock.unwrap_or_else(|| self.snapshot_tx.borrow().status.axis_lock);
 
                 // Defense-in-depth: if this vector maps to zero speed in core's JogMapping and a
                 // *different* caller owns the active jog, ignore it rather than stopping their motion.
                 let cfg_snapshot = self.config.lock().await.clone();
-                let mapped_speeds = JogMapping::from_config(&cfg_snapshot)
+                let mapped_speeds = cfg_snapshot
+                    .camera_by_id(jog_cam_id)
+                    .map(JogMapping::from_camera_profile)
+                    .unwrap_or_else(|| JogMapping::from_config(&cfg_snapshot))
                     .map_speeds(JogInput { pan, tilt }, axis_lock_from_wire(lock))
                     .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
                 let current_owner = self.jog_owner.load(Ordering::Acquire);
@@ -1258,11 +1771,12 @@ impl BackendEngine {
                     return Ok(None);
                 }
 
-                let (controller, jog) = self.active_parts().await?;
-                self.ensure_ai_tracking_disabled(&controller).await?;
+                let (controller, jog) = self.parts_for_camera(jog_cam_id).await?;
+                self.ensure_ai_tracking_disabled_for(jog_cam_id, &controller)
+                    .await?;
 
-                // Re-check epochs and gamepad gate after AI-disable HTTP call so any Stop/blur wins!
-                if jog_is_stale() {
+                // Re-check epochs, busy reservation, and gamepad gate after AI-disable HTTP call so any Stop/blur/recall wins!
+                if jog_is_stale() || self.is_camera_busy(jog_cam_id) {
                     return Ok(None);
                 }
 
@@ -1274,12 +1788,14 @@ impl BackendEngine {
                     self.jog_owner.store(intake.caller_id, Ordering::Release);
                     self.jog_owner_epoch
                         .store(intake.expected_caller_epoch, Ordering::Release);
+                    self.set_jog_owner_camera(Some(jog_cam_id));
                     if self.snapshot_tx.borrow().active_shot_id.is_some() {
                         self.publish_active_shot(None, None);
                     }
                     self.set_moving(true, Some(MotionReason::Jog));
                 } else if self.snapshot_tx.borrow().moving_reason == Some(MotionReason::Jog) {
                     self.jog_owner.store(NO_JOG_OWNER, Ordering::Release);
+                    self.set_jog_owner_camera(None);
                     self.set_moving(false, None);
                 }
                 Ok(None)
@@ -1295,34 +1811,160 @@ impl BackendEngine {
                         CommandError::new(ErrorCode::ShotNotFound, format!("shot not found: {id}"))
                     })?
                 };
-                let controller = self.active_controller().await?;
-                let _ = self.stop_all_motion().await;
-                self.ensure_ai_tracking_disabled(&controller).await?;
 
-                let mut opts = {
-                    let cfg = self.config.lock().await;
-                    RecallOptions::from(&*cfg)
-                };
-                if let Some(s) = speed {
-                    opts.speed = s;
+                let active_id = self.active_camera_id();
+                let cfg_snap = self.config.lock().await.clone();
+
+                // Build list of `(camera_id, single_camera_shot)` targets; treat orphaned/unassigned
+                // primary camera IDs as targeting the active camera so migrated shots always recall.
+                let mut targets: Vec<(Uuid, nadir_core::Shot)> = Vec::new();
+                let primary_cam = shot
+                    .camera_id
+                    .filter(|cid| cfg_snap.camera_by_id(*cid).is_some())
+                    .unwrap_or(active_id);
+                targets.push((
+                    primary_cam,
+                    nadir_core::Shot {
+                        linked_poses: Vec::new(),
+                        ..shot.clone()
+                    },
+                ));
+                for linked in &shot.linked_poses {
+                    if linked.camera_id != primary_cam {
+                        targets
+                            .push((linked.camera_id, linked.as_shot(shot.id, shot.name.clone())));
+                    }
                 }
-                if let Some(apply) = apply_image_settings {
-                    opts.apply_image_settings = apply;
+
+                // Resolve connected controllers + RecallOptions per target camera, guarding against
+                // duplicate physical IPs and tracking skipped offline cameras for clear feedback.
+                let mut ready: Vec<(Uuid, Arc<CameraController>, nadir_core::Shot, RecallOptions)> =
+                    Vec::new();
+                let mut seen_ips: HashSet<IpAddr> = HashSet::new();
+                let mut skipped_names: Vec<String> = Vec::new();
+                for (cam_id, cam_shot) in targets {
+                    let maybe_ctrl = self
+                        .cameras
+                        .lock()
+                        .await
+                        .get(&cam_id)
+                        .map(|c| Arc::clone(&c.controller));
+                    if let Some(ctrl) = maybe_ctrl {
+                        if !seen_ips.insert(ctrl.ip()) {
+                            let label = cfg_snap
+                                .camera_by_id(cam_id)
+                                .map(|c| c.name.clone())
+                                .unwrap_or_else(|| cam_id.to_string());
+                            skipped_names.push(format!("{label} (duplicate IP)"));
+                            continue;
+                        }
+                        let mut opts = cfg_snap
+                            .camera_by_id(cam_id)
+                            .map(RecallOptions::from)
+                            .unwrap_or_else(|| RecallOptions::from(&cfg_snap));
+                        if let Some(s) = speed {
+                            opts.speed = s;
+                        }
+                        if let Some(apply) = apply_image_settings {
+                            opts.apply_image_settings = apply;
+                        }
+                        ready.push((cam_id, ctrl, cam_shot, opts));
+                    } else {
+                        let label = cfg_snap
+                            .camera_by_id(cam_id)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| cam_id.to_string());
+                        skipped_names.push(label);
+                    }
+                }
+
+                if ready.is_empty() {
+                    // Preserve exact Hibernating vs Disconnected error for primary camera.
+                    let _ = self.parts_for_camera(primary_cam).await?;
+                    return Err(CommandError::new(
+                        ErrorCode::CameraDisconnected,
+                        "no camera targeted by this shot is currently connected",
+                    ));
+                }
+
+                // Reserve target cameras BEFORE stopping so no jog heartbeat can restart motion
+                // between stop, AI preflight, and VISCA move.
+                let reserved_ids: Vec<Uuid> = ready.iter().map(|(id, _, _, _)| *id).collect();
+                let _busy_guard = self.reserve_busy_cameras(&reserved_ids)?;
+                self.stop_all_motion().await?;
+
+                for (cam_id, ctrl, _, _) in &ready {
+                    self.ensure_ai_tracking_disabled_for(*cam_id, ctrl).await?;
                 }
 
                 self.set_moving(true, Some(MotionReason::Recall));
-                let result = controller.recall_shot(&shot, &opts).await;
+                let futures = ready
+                    .into_iter()
+                    .map(|(cam_id, ctrl, cam_shot, opts)| async move {
+                        let res = ctrl.recall_shot(&cam_shot, &opts).await;
+                        (cam_id, opts.apply_image_settings, res)
+                    });
+                let results = join_all(futures).await;
                 self.set_moving(false, None);
+                drop(_busy_guard);
 
-                let report =
-                    result.map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+                let mut primary_report = None;
+                let mut first_err = None;
+                let mut recalled_count = 0usize;
+                let mut any_apply_img = false;
+
+                for (cam_id, apply_img, res) in results {
+                    any_apply_img |= apply_img;
+                    match res {
+                        Ok(rep) => {
+                            recalled_count += 1;
+                            if cam_id == active_id || primary_report.is_none() {
+                                primary_report = Some(rep);
+                            }
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(CommandError::new(
+                                    core_error_to_code(&err),
+                                    err.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                let Some(report) = primary_report else {
+                    return Err(first_err.unwrap_or_else(|| {
+                        CommandError::new(ErrorCode::CameraError, "shot recall failed")
+                    }));
+                };
                 let summary = recall_report_to_wire(&report);
                 self.publish_active_shot(Some(shot.id), Some(summary.clone()));
-                self.poll_camera_once(opts.apply_image_settings).await;
+                self.poll_camera_once(any_apply_img).await;
+
+                if let Some(err) = first_err {
+                    return Err(CommandError::new(
+                        err.code,
+                        format!(
+                            "Recalled {:?} on {recalled_count} camera(s), but another camera failed: {}",
+                            shot.name, err.message
+                        ),
+                    ));
+                }
 
                 let arc_note = if summary.arced { ", arced" } else { "" };
+                let cam_note = if recalled_count > 1 {
+                    format!(" across {recalled_count} cameras")
+                } else {
+                    String::new()
+                };
+                let skipped_note = if skipped_names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [skipped offline: {}]", skipped_names.join(", "))
+                };
                 Ok(Some(format!(
-                    "Recalled {:?} in {:.2}s (pan {:+.1}°, tilt {:+.1}°, {:.2}x, roll {:+.1}°{arc_note})",
+                    "Recalled {:?}{cam_note} in {:.2}s (pan {:+.1}°, tilt {:+.1}°, {:.2}x, roll {:+.1}°{arc_note}){skipped_note}",
                     shot.name,
                     summary.elapsed_ms as f64 / 1000.0,
                     summary.pan_deg,
@@ -1335,25 +1977,8 @@ impl BackendEngine {
                 name,
                 include_image_settings,
             } => {
-                let controller = self.active_controller().await?;
-                let _ = self.stop_all_motion().await;
-                let captured = controller
-                    .capture_shot(name.trim(), include_image_settings)
+                self.save_shot_impl(name, include_image_settings, false)
                     .await
-                    .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
-
-                let (saved, all_shots) = {
-                    let mut store = self.store.lock().await;
-                    let saved = store
-                        .upsert(captured)
-                        .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
-                    let all: Vec<Shot> = store.shots().iter().map(shot_to_wire).collect();
-                    (saved, all)
-                };
-                let boot_id = self.config.lock().await.boot_shot_id;
-                self.publish_shots(all_shots, boot_id);
-                self.publish_active_shot(Some(saved.id), None);
-                Ok(Some(format!("Saved shot {:?}", saved.name)))
             }
             Command::UpdateShot {
                 id,
@@ -1365,6 +1990,7 @@ impl BackendEngine {
                         CommandError::new(ErrorCode::ShotNotFound, format!("shot not found: {id}"))
                     })?
                 };
+                let active_id = self.active_camera_id();
                 let controller = self.active_controller().await?;
                 let _ = self.stop_all_motion().await;
                 let had_image = existing.exposure.is_some()
@@ -1376,12 +2002,42 @@ impl BackendEngine {
                     .capture_shot(existing.name.clone(), capture_img)
                     .await
                     .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
-                captured.id = existing.id;
+
+                let updated_shot =
+                    if existing.camera_id.is_none() || existing.camera_id == Some(active_id) {
+                        captured.id = existing.id;
+                        captured.camera_id = existing.camera_id.or(Some(active_id));
+                        captured.linked_poses = existing.linked_poses;
+                        captured
+                    } else {
+                        let mut next = existing;
+                        let pose = LinkedCameraPose {
+                            camera_id: active_id,
+                            pan_deg: captured.pan_deg,
+                            tilt_deg: captured.tilt_deg,
+                            zoom: captured.zoom,
+                            roll_bias: captured.roll_bias,
+                            roll_joint_deg: captured.roll_joint_deg,
+                            exposure: captured.exposure,
+                            white_balance: captured.white_balance,
+                            focus: captured.focus,
+                        };
+                        if let Some(slot) = next
+                            .linked_poses
+                            .iter_mut()
+                            .find(|p| p.camera_id == active_id)
+                        {
+                            *slot = pose;
+                        } else {
+                            next.linked_poses.push(pose);
+                        }
+                        next
+                    };
 
                 let (saved, all_shots) = {
                     let mut store = self.store.lock().await;
                     let saved = store
-                        .upsert(captured)
+                        .upsert(updated_shot)
                         .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
                     let all: Vec<Shot> = store.shots().iter().map(shot_to_wire).collect();
                     (saved, all)
@@ -1418,8 +2074,19 @@ impl BackendEngine {
                 };
                 let boot_id = {
                     let mut cfg = self.config.lock().await;
+                    let mut changed = false;
+                    for cam in &mut cfg.cameras {
+                        if cam.boot_shot_id == Some(id) {
+                            cam.boot_shot_id = None;
+                            changed = true;
+                        }
+                    }
                     if cfg.boot_shot_id == Some(id) {
                         cfg.boot_shot_id = None;
+                        changed = true;
+                    }
+                    if changed {
+                        cfg.sync_legacy_fields_from_active();
                         if let Err(err) = cfg.save(&self.config_path) {
                             tracing::warn!(
                                 "failed to persist cleared boot_shot_id after delete: {err}"
@@ -1429,8 +2096,7 @@ impl BackendEngine {
                                 format!("Deleted shot, but failed to update config: {err}"),
                             );
                         }
-                        let cfg_clone = cfg.clone();
-                        self.snapshot_tx.send_modify(|s| s.config = cfg_clone);
+                        self.sync_config_to_snapshot(&cfg);
                     }
                     cfg.boot_shot_id
                 };
@@ -1468,11 +2134,13 @@ impl BackendEngine {
                 };
                 {
                     let mut cfg = self.config.lock().await;
-                    cfg.boot_shot_id = id;
+                    if let Some(cam) = cfg.active_camera_mut() {
+                        cam.boot_shot_id = id;
+                    }
+                    cfg.sync_legacy_fields_from_active();
                     cfg.save(&self.config_path)
                         .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
-                    let cfg_clone = cfg.clone();
-                    self.snapshot_tx.send_modify(|s| s.config = cfg_clone);
+                    self.sync_config_to_snapshot(&cfg);
                 }
                 self.publish_shots(shots, id);
                 Ok(Some(if id.is_some() {
@@ -1543,6 +2211,48 @@ impl BackendEngine {
                 if axis != NudgeAxis::Zoom {
                     self.poll_camera_once(false).await;
                 }
+                Ok(None)
+            }
+            Command::SetPanTilt {
+                pan_deg,
+                tilt_deg,
+                speed,
+            } => {
+                // Pin target camera ID once so a concurrent camera switch never mixes AI state,
+                // singularity-arc config, or readback status across two different cameras.
+                let target_cam_id = self.active_camera_id();
+                let (controller, _) = self.parts_for_camera(target_cam_id).await?;
+                let _busy_guard = self.reserve_busy_cameras(&[target_cam_id])?;
+                self.stop_all_motion().await?;
+                self.ensure_ai_tracking_disabled_for(target_cam_id, &controller)
+                    .await?;
+                let (default_speed, singularity_arc) = {
+                    let cfg = self.config.lock().await;
+                    cfg.camera_by_id(target_cam_id)
+                        .map(|c| (c.default_speed, c.singularity_arc_enabled))
+                        .unwrap_or((cfg.default_speed, cfg.singularity_arc_enabled))
+                };
+                self.set_moving(true, Some(MotionReason::Nudge));
+                let res = controller
+                    .set_pan_tilt(
+                        pan_deg,
+                        tilt_deg,
+                        speed.unwrap_or(default_speed),
+                        singularity_arc,
+                    )
+                    .await;
+                if self.snapshot_tx.borrow().moving_reason == Some(MotionReason::Nudge) {
+                    self.set_moving(false, None);
+                }
+                let settled =
+                    res.map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+                if self.snapshot_tx.borrow().active_shot_id.is_some() {
+                    self.publish_active_shot(None, None);
+                }
+                self.publish_status_for(target_cam_id, |st| {
+                    st.pan_deg = Some((settled.pan_deg() * 1000.0).round() / 1000.0);
+                    st.tilt_deg = Some((settled.tilt_deg() * 1000.0).round() / 1000.0);
+                });
                 Ok(None)
             }
             Command::SetZoom { ratio, speed } => {
@@ -1658,14 +2368,15 @@ impl BackendEngine {
                 Ok(Some(format!("Set AI tracking mode to {trimmed:?}")))
             }
             Command::Sleep => {
+                let active_id = self.active_camera_id();
                 let controller = self.active_controller().await?;
                 let _ = self.stop_all_motion().await;
                 self.set_moving(true, Some(MotionReason::Sleep));
                 let res = controller.sleep().await;
                 self.set_moving(false, None);
                 res.map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
-                self.disconnect_camera(false, false).await;
-                self.publish_status(|st| {
+                self.disconnect_camera(active_id, false, false).await;
+                self.publish_status_for(active_id, |st| {
                     st.connected = false;
                     st.power_state = PowerState::Hibernating;
                 });
@@ -1675,25 +2386,39 @@ impl BackendEngine {
                 wait_for_unstow,
                 recall_boot_shot,
             } => {
-                self.user_disconnected.store(false, Ordering::Release);
-                let ip = self.config.lock().await.camera_ip.ok_or_else(|| {
-                    CommandError::new(
-                        ErrorCode::CameraDisconnected,
-                        "no camera IP configured; enter camera IP first",
-                    )
-                })?;
+                let active_id = self.active_camera_id();
+                self.set_user_disconnected(active_id, false);
+                let ip = self
+                    .config
+                    .lock()
+                    .await
+                    .camera_by_id(active_id)
+                    .and_then(|c| c.ip)
+                    .ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::CameraDisconnected,
+                            "no camera IP configured; enter camera IP first",
+                        )
+                    })?;
                 let http = HttpClient::new(ip)
                     .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
 
                 self.set_moving(true, Some(MotionReason::Wake));
                 let wake_res = wake_camera(&http, wait_for_unstow).await;
                 self.set_moving(false, None);
-                wake_res.map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+                wake_res.map_err(|e| {
+                    CommandError::new(core_error_to_code(&e), format_wake_error(ip, &e))
+                })?;
 
-                self.try_connect(ip, false).await;
+                self.try_connect(active_id, ip, false).await;
 
                 // Copy boot_shot_id and drop config lock *before* awaiting RecallShot (avoids deadlock).
-                let boot_id = self.config.lock().await.boot_shot_id;
+                let boot_id = self
+                    .config
+                    .lock()
+                    .await
+                    .camera_by_id(active_id)
+                    .and_then(|c| c.boot_shot_id);
                 if recall_boot_shot && let Some(shot_id) = boot_id {
                     let recall_intake = ProtocolIntake {
                         caller_id: intake.caller_id,
@@ -1716,6 +2441,404 @@ impl BackendEngine {
             }
         }
     }
+
+    async fn save_shot_impl(
+        &self,
+        name: String,
+        include_image_settings: bool,
+        link_all_connected: bool,
+    ) -> std::result::Result<Option<String>, CommandError> {
+        let active_id = self.active_camera_id();
+        let controller = self.active_controller().await?;
+        let _ = self.stop_all_motion().await;
+        let mut captured = controller
+            .capture_shot(name.trim(), include_image_settings)
+            .await
+            .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+        captured.camera_id = Some(active_id);
+
+        let mut failed_captures: Vec<String> = Vec::new();
+        if link_all_connected {
+            let cfg_snap = self.config.lock().await.clone();
+            let other_cameras: Vec<(Uuid, Arc<CameraController>)> = {
+                let guard = self.cameras.lock().await;
+                guard
+                    .iter()
+                    .filter(|(id, _)| **id != active_id)
+                    .map(|(id, cam)| (*id, Arc::clone(&cam.controller)))
+                    .collect()
+            };
+            let captures = join_all(other_cameras.into_iter().map(|(cam_id, ctrl)| async move {
+                (
+                    cam_id,
+                    ctrl.capture_shot("linked", include_image_settings).await,
+                )
+            }))
+            .await;
+            for (cam_id, res) in captures {
+                match res {
+                    Ok(other_shot) => {
+                        captured.linked_poses.push(LinkedCameraPose {
+                            camera_id: cam_id,
+                            pan_deg: other_shot.pan_deg,
+                            tilt_deg: other_shot.tilt_deg,
+                            zoom: other_shot.zoom,
+                            roll_bias: other_shot.roll_bias,
+                            roll_joint_deg: other_shot.roll_joint_deg,
+                            exposure: other_shot.exposure,
+                            white_balance: other_shot.white_balance,
+                            focus: other_shot.focus,
+                        });
+                    }
+                    Err(_) => {
+                        let label = cfg_snap
+                            .camera_by_id(cam_id)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| cam_id.to_string());
+                        failed_captures.push(label);
+                    }
+                }
+            }
+        }
+
+        let linked_total = captured.linked_poses.len() + 1;
+        let (saved, all_shots) = {
+            let mut store = self.store.lock().await;
+            let saved = store
+                .upsert(captured)
+                .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+            let all: Vec<Shot> = store.shots().iter().map(shot_to_wire).collect();
+            (saved, all)
+        };
+        let boot_id = self.config.lock().await.boot_shot_id;
+        self.publish_shots(all_shots, boot_id);
+        self.publish_active_shot(Some(saved.id), None);
+        let warn_note = if failed_captures.is_empty() {
+            String::new()
+        } else {
+            format!(" [failed to capture: {}]", failed_captures.join(", "))
+        };
+        if linked_total > 1 {
+            Ok(Some(format!(
+                "Saved linked shot {:?} ({linked_total} cameras){warn_note}",
+                saved.name
+            )))
+        } else {
+            Ok(Some(format!("Saved shot {:?}{warn_note}", saved.name)))
+        }
+    }
+
+    async fn link_active_camera_to_shot(
+        &self,
+        shot_id: Uuid,
+        include_image_settings: bool,
+    ) -> std::result::Result<String, CommandError> {
+        let mut existing = {
+            let store = self.store.lock().await;
+            store.get_by_id(shot_id).cloned().ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::ShotNotFound,
+                    format!("shot not found: {shot_id}"),
+                )
+            })?
+        };
+        let active_id = self.active_camera_id();
+        let controller = self.active_controller().await?;
+        let _ = self.stop_all_motion().await;
+        let captured = controller
+            .capture_shot(existing.name.clone(), include_image_settings)
+            .await
+            .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+
+        // If linking another camera to a legacy unassigned shot (`camera_id: None`), preserve the
+        // original pose under the first configured camera rather than overwriting it.
+        if existing.camera_id.is_none() {
+            let first_cam = self
+                .config
+                .lock()
+                .await
+                .cameras
+                .first()
+                .map(|c| c.id)
+                .unwrap_or(active_id);
+            existing.camera_id = Some(first_cam);
+        }
+
+        if existing.camera_id == Some(active_id) {
+            existing.pan_deg = captured.pan_deg;
+            existing.tilt_deg = captured.tilt_deg;
+            existing.zoom = captured.zoom;
+            existing.roll_bias = captured.roll_bias;
+            existing.roll_joint_deg = captured.roll_joint_deg;
+            if include_image_settings {
+                existing.exposure = captured.exposure;
+                existing.white_balance = captured.white_balance;
+                existing.focus = captured.focus;
+            }
+        } else {
+            let pose = LinkedCameraPose {
+                camera_id: active_id,
+                pan_deg: captured.pan_deg,
+                tilt_deg: captured.tilt_deg,
+                zoom: captured.zoom,
+                roll_bias: captured.roll_bias,
+                roll_joint_deg: captured.roll_joint_deg,
+                exposure: captured.exposure,
+                white_balance: captured.white_balance,
+                focus: captured.focus,
+            };
+            if let Some(slot) = existing
+                .linked_poses
+                .iter_mut()
+                .find(|p| p.camera_id == active_id)
+            {
+                *slot = pose;
+            } else {
+                existing.linked_poses.push(pose);
+            }
+        }
+
+        let (saved, all_shots) = {
+            let mut store = self.store.lock().await;
+            let saved = store
+                .upsert(existing)
+                .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+            let all: Vec<Shot> = store.shots().iter().map(shot_to_wire).collect();
+            (saved, all)
+        };
+        let boot_id = self.config.lock().await.boot_shot_id;
+        self.publish_shots(all_shots, boot_id);
+        Ok(format!(
+            "Linked current camera to shot {:?} ({} camera(s))",
+            saved.name,
+            saved.linked_poses.len() + 1
+        ))
+    }
+
+    async fn unlink_camera_from_shot(
+        &self,
+        shot_id: Uuid,
+        camera_id: Uuid,
+    ) -> std::result::Result<String, CommandError> {
+        let mut existing = {
+            let store = self.store.lock().await;
+            store.get_by_id(shot_id).cloned().ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::ShotNotFound,
+                    format!("shot not found: {shot_id}"),
+                )
+            })?
+        };
+        let before = existing.linked_poses.len();
+        existing.linked_poses.retain(|p| p.camera_id != camera_id);
+        if existing.linked_poses.len() == before {
+            return Err(CommandError::new(
+                ErrorCode::InvalidParameter,
+                "camera is not linked as a secondary pose on this shot",
+            ));
+        }
+        let (saved, all_shots) = {
+            let mut store = self.store.lock().await;
+            let saved = store
+                .upsert(existing)
+                .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+            let all: Vec<Shot> = store.shots().iter().map(shot_to_wire).collect();
+            (saved, all)
+        };
+        let boot_id = self.config.lock().await.boot_shot_id;
+        self.publish_shots(all_shots, boot_id);
+        Ok(format!("Unlinked camera from shot {:?}", saved.name))
+    }
+
+    async fn select_camera(&self, id: Uuid) {
+        let _ = self.stop_all_motion().await;
+        let updated_status = {
+            let mut cfg = self.config.lock().await;
+            if cfg.camera_by_id(id).is_none() {
+                self.set_banner(true, format!("Camera {id} not found"));
+                return;
+            }
+            cfg.active_camera_id = Some(id);
+            cfg.sync_legacy_fields_from_active();
+            if let Err(err) = cfg.save(&self.config_path) {
+                tracing::warn!("failed to persist active_camera_id: {err}");
+            }
+            self.sync_config_to_snapshot(&cfg);
+            self.camera_statuses
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&id).cloned())
+                .unwrap_or_default()
+        };
+        self.broadcast(Event::CameraStatus(Box::new(updated_status)));
+        let shots = self.snapshot_tx.borrow().shots.clone();
+        let boot_id = self.snapshot_tx.borrow().boot_shot_id;
+        self.broadcast(Event::Shots {
+            shots,
+            boot_shot_id: boot_id,
+        });
+    }
+
+    async fn add_camera(&self, name: String, ip: Option<IpAddr>) {
+        // Stop any active jog on the previous camera before switching selection.
+        let _ = self.stop_all_motion().await;
+        let trimmed = name.trim();
+        let (id, label) = {
+            let mut cfg = self.config.lock().await;
+            if let Some(target_ip) = ip
+                && let Some(dup) = cfg.cameras.iter().find(|c| c.ip == Some(target_ip))
+            {
+                self.set_banner(
+                    true,
+                    format!(
+                        "IP {target_ip} is already assigned to camera {:?}",
+                        dup.name
+                    ),
+                );
+                return;
+            }
+            let label = if trimmed.is_empty() {
+                format!("Camera {}", cfg.cameras.len() + 1)
+            } else {
+                trimmed.to_owned()
+            };
+            let profile = CameraProfile::new(label.clone(), ip);
+            let id = profile.id;
+            cfg.cameras.push(profile);
+            cfg.active_camera_id = Some(id);
+            cfg.sync_legacy_fields_from_active();
+            if let Err(err) = cfg.save(&self.config_path) {
+                self.set_banner(true, format!("Failed to save config: {err}"));
+            }
+            if let Ok(mut statuses) = self.camera_statuses.lock() {
+                statuses.insert(id, CameraStatusPayload::default());
+            }
+            self.sync_config_to_snapshot(&cfg);
+            (id, label)
+        };
+        self.set_banner(false, format!("Added camera {label:?}"));
+        if let Some(ip) = ip {
+            self.try_connect(id, ip, true).await;
+        }
+    }
+
+    async fn update_camera(&self, id: Uuid, name: String, ip: Option<IpAddr>) {
+        let (ip_changed, next_ip) = {
+            let mut cfg = self.config.lock().await;
+            if let Some(target_ip) = ip
+                && let Some(dup) = cfg
+                    .cameras
+                    .iter()
+                    .find(|c| c.id != id && c.ip == Some(target_ip))
+            {
+                self.set_banner(
+                    true,
+                    format!(
+                        "IP {target_ip} is already assigned to camera {:?}",
+                        dup.name
+                    ),
+                );
+                return;
+            }
+            let Some(cam) = cfg.camera_by_id_mut(id) else {
+                self.set_banner(true, format!("Camera {id} not found"));
+                return;
+            };
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                cam.name = trimmed.to_owned();
+            }
+            let ip_changed = cam.ip != ip;
+            cam.ip = ip;
+            cfg.sync_legacy_fields_from_active();
+            if let Err(err) = cfg.save(&self.config_path) {
+                self.set_banner(true, format!("Failed to save config: {err}"));
+            }
+            self.sync_config_to_snapshot(&cfg);
+            (ip_changed, ip)
+        };
+        if ip_changed {
+            self.set_user_disconnected(id, false);
+            if let Some(ip) = next_ip {
+                self.try_connect(id, ip, true).await;
+            } else {
+                self.disconnect_camera(id, false, false).await;
+            }
+        }
+    }
+
+    async fn remove_camera(&self, id: Uuid) {
+        let can_remove = {
+            let cfg = self.config.lock().await;
+            cfg.cameras.len() > 1 && cfg.camera_by_id(id).is_some()
+        };
+        if !can_remove {
+            self.set_banner(true, "Cannot remove the only configured camera");
+            return;
+        }
+        self.disconnect_camera(id, false, false).await;
+        self.set_user_disconnected(id, false);
+        let removed_name = {
+            let mut cfg = self.config.lock().await;
+            let name = cfg
+                .camera_by_id(id)
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
+            cfg.cameras.retain(|c| c.id != id);
+            if cfg.active_camera_id == Some(id) {
+                cfg.active_camera_id = cfg.cameras.first().map(|c| c.id);
+            }
+            cfg.sync_legacy_fields_from_active();
+            if let Ok(mut statuses) = self.camera_statuses.lock() {
+                statuses.remove(&id);
+            }
+            if let Err(err) = cfg.save(&self.config_path) {
+                self.set_banner(true, format!("Failed to save config: {err}"));
+            }
+            self.sync_config_to_snapshot(&cfg);
+            name
+        };
+        self.set_banner(false, format!("Removed camera {removed_name:?}"));
+    }
+}
+
+fn format_unreachable_hint(ip: IpAddr) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "Camera at {ip} is unreachable — check camera power and macOS System Settings > Privacy & Security > Local Network"
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        format!("Camera at {ip} is unreachable")
+    }
+}
+
+fn format_wake_error(ip: IpAddr, err: &nadir_core::Error) -> String {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    let looks_like_network_block = lower.contains("no route to host")
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("error sending request")
+        || lower.contains("connection refused")
+        || lower.contains("timed out");
+    if looks_like_network_block {
+        #[cfg(target_os = "macos")]
+        {
+            return format!(
+                "Cannot reach camera at {ip} to wake it — if Local Network access hasn't been granted, enable Nadir in macOS System Settings > Privacy & Security > Local Network (and verify the camera is powered/connected)"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return format!(
+                "Cannot reach camera at {ip} to wake it — check network connectivity and camera power ({msg})"
+            );
+        }
+    }
+    msg
 }
 
 async fn run_backend_loop(
@@ -1727,11 +2850,20 @@ async fn run_backend_loop(
     let (ws_shutdown_tx, ws_shutdown_rx) = watch::channel(false);
     let ws_task = tokio::spawn(server::serve(bound, handle, ws_shutdown_rx));
 
-    // Kick off initial connection if a camera IP is configured.
-    if let Some(ip) = engine.config.lock().await.camera_ip {
+    // Kick off initial connections for all configured cameras that have an IP.
+    let initial_connects: Vec<(Uuid, IpAddr)> = {
+        let cfg = engine.config.lock().await;
+        cfg.cameras
+            .iter()
+            .filter_map(|c| c.ip.map(|ip| (c.id, ip)))
+            .collect()
+    };
+    let active_on_start = engine.active_camera_id();
+    for (cam_id, ip) in initial_connects {
         let eng = Arc::clone(&engine);
+        let announce = cam_id == active_on_start;
         tokio::spawn(async move {
-            eng.try_connect(ip, true).await;
+            eng.try_connect(cam_id, ip, announce).await;
         });
     }
 
@@ -1753,7 +2885,7 @@ async fn run_backend_loop(
                         engine.shutting_down.store(true, Ordering::Release);
                         engine.jog_epoch.fetch_add(1, Ordering::AcqRel);
                         let _ = ws_shutdown_tx.send(true);
-                        engine.disconnect_camera(false, false).await;
+                        engine.disconnect_all_cameras().await;
                         let _ = ws_task.await;
                         let _ = reply.send(());
                         return;
@@ -1769,29 +2901,109 @@ async fn run_backend_loop(
                         });
                     }
                     BackendRequest::ConnectCamera { ip } => {
-                        engine.user_disconnected.store(false, Ordering::Release);
+                        let active_id = engine.active_camera_id();
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
                             {
                                 let mut cfg = eng.config.lock().await;
-                                cfg.camera_ip = Some(ip);
+                                if let Some(dup) = cfg
+                                    .cameras
+                                    .iter()
+                                    .find(|c| c.id != active_id && c.ip == Some(ip))
+                                {
+                                    eng.set_banner(
+                                        true,
+                                        format!(
+                                            "IP {ip} is already assigned to camera {:?}",
+                                            dup.name
+                                        ),
+                                    );
+                                    return;
+                                }
+                                if let Some(cam) = cfg.camera_by_id_mut(active_id) {
+                                    cam.ip = Some(ip);
+                                }
+                                cfg.sync_legacy_fields_from_active();
                                 if let Err(err) = cfg.save(&eng.config_path) {
                                     tracing::warn!("failed to save camera_ip to config: {err}");
                                 }
-                                let cfg_clone = cfg.clone();
-                                eng.snapshot_tx.send_modify(|s| {
-                                    s.camera_ip = Some(ip);
-                                    s.config = cfg_clone;
-                                });
+                                eng.sync_config_to_snapshot(&cfg);
                             }
-                            eng.try_connect(ip, true).await;
+                            eng.set_user_disconnected(active_id, false);
+                            eng.try_connect(active_id, ip, true).await;
                         });
                     }
                     BackendRequest::DisconnectCamera => {
+                        let active_id = engine.active_camera_id();
                         engine.jog_epoch.fetch_add(1, Ordering::AcqRel);
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
-                            eng.disconnect_camera(true, true).await;
+                            eng.disconnect_camera(active_id, true, true).await;
+                        });
+                    }
+                    BackendRequest::SelectCamera { id } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            eng.select_camera(id).await;
+                        });
+                    }
+                    BackendRequest::AddCamera { name, ip } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            eng.add_camera(name, ip).await;
+                        });
+                    }
+                    BackendRequest::UpdateCamera { id, name, ip } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            eng.update_camera(id, name, ip).await;
+                        });
+                    }
+                    BackendRequest::RemoveCamera { id } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            eng.remove_camera(id).await;
+                        });
+                    }
+                    BackendRequest::SaveLinkedShot {
+                        name,
+                        include_image_settings,
+                        link_all_connected,
+                    } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            match eng
+                                .save_shot_impl(name, include_image_settings, link_all_connected)
+                                .await
+                            {
+                                Ok(Some(msg)) => eng.set_banner(false, msg),
+                                Ok(None) => {}
+                                Err(err) => eng.set_banner(true, err.message),
+                            }
+                        });
+                    }
+                    BackendRequest::LinkActiveCameraToShot {
+                        shot_id,
+                        include_image_settings,
+                    } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            match eng
+                                .link_active_camera_to_shot(shot_id, include_image_settings)
+                                .await
+                            {
+                                Ok(msg) => eng.set_banner(false, msg),
+                                Err(err) => eng.set_banner(true, err.message),
+                            }
+                        });
+                    }
+                    BackendRequest::UnlinkCameraFromShot { shot_id, camera_id } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            match eng.unlink_camera_from_shot(shot_id, camera_id).await {
+                                Ok(msg) => eng.set_banner(false, msg),
+                                Err(err) => eng.set_banner(true, err.message),
+                            }
                         });
                     }
                     BackendRequest::RefreshNow => {
@@ -1806,23 +3018,59 @@ async fn run_backend_loop(
                         singularity_arc_enabled,
                         roll_encoder_trim_enabled,
                     } => {
+                        let active_id = engine.active_camera_id();
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
-                            let updated_cfg = {
+                            let updated_mapping = {
                                 let mut cfg = eng.config.lock().await;
-                                cfg.default_speed = default_speed.clamp(1, 24);
-                                cfg.inverted_mount = inverted_mount;
-                                cfg.singularity_arc_enabled = singularity_arc_enabled;
-                                cfg.roll_encoder_trim_enabled = roll_encoder_trim_enabled;
+                                let clamped_speed = default_speed.clamp(1, 24);
+                                if let Some(cam) = cfg.camera_by_id_mut(active_id) {
+                                    cam.default_speed = clamped_speed;
+                                    cam.inverted_mount = inverted_mount;
+                                    cam.singularity_arc_enabled = singularity_arc_enabled;
+                                    cam.roll_encoder_trim_enabled = roll_encoder_trim_enabled;
+                                }
+                                cfg.sync_legacy_fields_from_active();
                                 if let Err(err) = cfg.save(&eng.config_path) {
                                     eng.set_banner(true, format!("Failed to save config: {err}"));
                                 }
-                                cfg.clone()
+                                eng.sync_config_to_snapshot(&cfg);
+                                cfg.camera_by_id(active_id)
+                                    .map(JogMapping::from_camera_profile)
+                                    .unwrap_or_else(|| JogMapping::from_config(&cfg))
                             };
-                            eng.snapshot_tx.send_modify(|s| s.config = updated_cfg.clone());
-                            if let Some(active) = eng.camera.lock().await.as_ref() {
-                                active.jog.set_mapping(JogMapping::from_config(&updated_cfg));
+                            if let Some(active) = eng.cameras.lock().await.get(&active_id) {
+                                active.jog.set_mapping(updated_mapping);
                             }
+                        });
+                    }
+                    BackendRequest::SetTheme { theme } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            let mut cfg = eng.config.lock().await;
+                            cfg.theme = theme;
+                            if let Err(err) = cfg.save(&eng.config_path) {
+                                eng.set_banner(true, format!("Failed to save theme: {err}"));
+                            }
+                            eng.sync_config_to_snapshot(&cfg);
+                        });
+                    }
+                    BackendRequest::SetPreviewPrefs {
+                        camera_id,
+                        device,
+                        resolution,
+                    } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            let mut cfg = eng.config.lock().await;
+                            if let Some(cam) = cfg.camera_by_id_mut(camera_id) {
+                                cam.preview_device = device;
+                                cam.preview_resolution = resolution;
+                            }
+                            if let Err(err) = cfg.save(&eng.config_path) {
+                                tracing::warn!("failed to save preview preferences: {err}");
+                            }
+                            eng.sync_config_to_snapshot(&cfg);
                         });
                     }
                     BackendRequest::Protocol {
@@ -1897,7 +3145,7 @@ async fn run_backend_loop(
 
     engine.shutting_down.store(true, Ordering::Release);
     let _ = ws_shutdown_tx.send(true);
-    engine.disconnect_camera(false, false).await;
+    engine.disconnect_all_cameras().await;
     let _ = ws_task.await;
 }
 
@@ -1911,8 +3159,14 @@ mod tests {
         let cfg_path = base.with_extension("toml");
         let shots_path = base.with_extension("json");
         let store = ShotStore::open(&shots_path).unwrap();
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        let active_camera_id = cfg.ensure_cameras();
+        let mut initial_statuses = HashMap::new();
+        initial_statuses.insert(active_camera_id, CameraStatusPayload::default());
+        let cameras = build_camera_summaries(&cfg, &initial_statuses);
         let (snapshot_tx, _) = watch::channel(AppSnapshot {
+            active_camera_id,
+            cameras,
             camera_ip: None,
             api_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             ws_clients: 0,
@@ -1932,6 +3186,7 @@ mod tests {
             cfg,
             cfg_path,
             store,
+            initial_statuses,
             snapshot_tx,
             events_tx,
             Arc::new(AtomicUsize::new(0)),
@@ -1939,6 +3194,90 @@ mod tests {
         );
         let _ = std::fs::remove_file(&shots_path);
         engine
+    }
+
+    #[tokio::test]
+    async fn multi_camera_add_select_update_remove_and_theme_persist() {
+        let engine = dummy_engine();
+        let first_id = engine.active_camera_id();
+        assert_eq!(engine.snapshot_tx.borrow().cameras.len(), 1);
+
+        // Cannot remove the only camera.
+        engine.remove_camera(first_id).await;
+        assert_eq!(engine.snapshot_tx.borrow().cameras.len(), 1);
+
+        // Adding a second camera selects it and updates summaries.
+        engine.add_camera("Side Angle".to_owned(), None).await;
+        let second_id = engine.active_camera_id();
+        assert_ne!(second_id, first_id);
+        assert_eq!(engine.snapshot_tx.borrow().cameras.len(), 2);
+        assert_eq!(engine.snapshot_tx.borrow().cameras[1].name, "Side Angle");
+
+        // Renaming and switching back to first camera works cleanly.
+        engine
+            .update_camera(second_id, "Side Cam".to_owned(), None)
+            .await;
+        assert_eq!(engine.snapshot_tx.borrow().cameras[1].name, "Side Cam");
+
+        engine.select_camera(first_id).await;
+        assert_eq!(engine.active_camera_id(), first_id);
+
+        // Removing the second camera leaves only the first.
+        engine.remove_camera(second_id).await;
+        assert_eq!(engine.snapshot_tx.borrow().cameras.len(), 1);
+        assert_eq!(engine.active_camera_id(), first_id);
+
+        // Duplicate IP assignment must be rejected.
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+        engine
+            .update_camera(first_id, "Camera 1".to_owned(), Some(ip))
+            .await;
+        engine.add_camera("Duplicate IP".to_owned(), Some(ip)).await;
+        assert_eq!(engine.snapshot_tx.borrow().cameras.len(), 1);
+
+        let _ = std::fs::remove_file(&engine.config_path);
+    }
+
+    #[tokio::test]
+    async fn unrelated_camera_disconnect_preserves_active_jog_owner_and_busy_blocks_jog() {
+        let engine = dummy_engine();
+        let cam_a = engine.active_camera_id();
+        engine.add_camera("Cam B".to_owned(), None).await;
+        let cam_b = engine.active_camera_id();
+        engine.select_camera(cam_a).await;
+
+        // Simulate active gamepad jog on cam_a.
+        engine.jog_owner.store(GAMEPAD_CALLER_ID, Ordering::Release);
+        engine.set_jog_owner_camera(Some(cam_a));
+        engine.set_moving(true, Some(MotionReason::Jog));
+
+        // Disconnecting unrelated cam_b must NOT wipe cam_a's jog ownership.
+        engine.disconnect_camera_inner(cam_b, false).await;
+        assert_eq!(engine.jog_owner.load(Ordering::Acquire), GAMEPAD_CALLER_ID);
+        assert_eq!(engine.jog_owner_camera(), Some(cam_a));
+        assert!(engine.snapshot_tx.borrow().moving);
+
+        // Reserving cam_a as busy rejects Command::Jog with Busy.
+        let _guard = engine.reserve_busy_cameras(&[cam_a]).unwrap();
+        let err = engine
+            .execute_protocol(
+                ProtocolIntake {
+                    caller_id: UI_CALLER_ID,
+                    expected_jog_epoch: engine.jog_epoch.load(Ordering::Acquire),
+                    expected_caller_epoch: engine.caller_stop_epoch(UI_CALLER_ID),
+                    expected_gamepad_gate: None,
+                },
+                Command::Jog {
+                    pan: 0.5,
+                    tilt: 0.0,
+                    axis_lock: Some(AxisLock::Free),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Busy);
+
+        let _ = std::fs::remove_file(&engine.config_path);
     }
 
     #[tokio::test]

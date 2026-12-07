@@ -1307,6 +1307,7 @@ mod tests {
         Shot {
             id: Uuid::new_v4(),
             name: name.to_owned(),
+            camera_id: None,
             pan_deg: 0.0,
             tilt_deg: -45.0,
             zoom: 1.0,
@@ -1315,6 +1316,7 @@ mod tests {
             exposure: None,
             white_balance: None,
             focus: None,
+            linked_poses: Vec::new(),
         }
     }
 
