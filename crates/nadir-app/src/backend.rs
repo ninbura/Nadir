@@ -10,8 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
 use nadir_core::{
-    AppTheme, CameraController, CameraProfile, Config, HttpClient, JogInput, JogMapping,
-    JogSession, LinkedCameraPose, PowerState as CorePower, RecallOptions, ShotStore, StatusWatcher,
+    AppTheme, CameraController, CameraProfile, Config, DEFAULT_VIRTUAL_CAMERA_ID, HttpClient,
+    JogInput, JogMapping, JogSession, LinkedCameraPose, MAX_VIRTUAL_CAMERAS,
+    PowerState as CorePower, RecallOptions, ShotStore, StatusWatcher, VirtualCameraConfig,
     wake_camera,
 };
 use nadir_protocol::{
@@ -63,8 +64,14 @@ pub struct CameraSummary {
     pub camera_name: Option<String>,
     /// Preferred local UVC preview device name, if saved.
     pub preview_device: Option<String>,
-    /// Preferred preview resolution `(width, height)`, if saved.
+    /// Preferred GPUI preview render resolution `(width, height)`, if saved.
     pub preview_resolution: Option<(u32, u32)>,
+    /// Preferred hardware UVC capture resolution `(width, height)`, if saved.
+    pub capture_resolution: Option<(u32, u32)>,
+    /// Preferred locked hardware capture FPS (`None` = Auto), if saved.
+    pub capture_fps: Option<u32>,
+    /// Whether strict AVFoundation configuration locking is enabled for this camera.
+    pub lock_capture_config: bool,
 }
 
 /// Complete live state snapshot observed by GPUI and used to hydrate newly connected WS clients.
@@ -170,12 +177,26 @@ pub enum BackendRequest {
     },
     /// Persist desktop color theme preference (`dark` or `light`).
     SetTheme { theme: AppTheme },
-    /// Persist preferred live preview UVC device and resolution for a camera profile.
-    SetPreviewPrefs {
+    /// Persist preferred live capture & preview settings for a camera profile.
+    SetCapturePrefs {
         camera_id: Uuid,
         device: Option<String>,
-        resolution: Option<(u32, u32)>,
+        preview_resolution: Option<(u32, u32)>,
+        capture_resolution: Option<(u32, u32)>,
+        capture_fps: Option<u32>,
+        lock_capture_config: bool,
     },
+    /// Add a new dynamic virtual camera to `config.virtual_cameras`.
+    AddVirtualCamera { name: String },
+    /// Update a dynamic virtual camera's name, enable state, or output resolution.
+    UpdateVirtualCamera {
+        id: Uuid,
+        name: String,
+        enabled: bool,
+        output_resolution: Option<(u32, u32)>,
+    },
+    /// Remove a dynamic virtual camera (primary bootstrap device cannot be removed).
+    RemoveVirtualCamera { id: Uuid },
     /// Clear the UI feedback banner.
     ClearBanner,
     /// Gracefully stop any active jog session and shut down the backend.
@@ -476,18 +497,50 @@ impl BackendHandle {
         let _ = self.tx.send(BackendRequest::SetTheme { theme });
     }
 
-    /// Persist preferred live preview UVC device and resolution for `camera_id`.
-    pub fn set_preview_prefs(
+    /// Persist preferred live capture & preview settings for `camera_id`.
+    pub fn set_capture_prefs(
         &self,
         camera_id: Uuid,
         device: Option<String>,
-        resolution: Option<(u32, u32)>,
+        preview_resolution: Option<(u32, u32)>,
+        capture_resolution: Option<(u32, u32)>,
+        capture_fps: Option<u32>,
+        lock_capture_config: bool,
     ) {
-        let _ = self.tx.send(BackendRequest::SetPreviewPrefs {
+        let _ = self.tx.send(BackendRequest::SetCapturePrefs {
             camera_id,
             device,
-            resolution,
+            preview_resolution,
+            capture_resolution,
+            capture_fps,
+            lock_capture_config,
         });
+    }
+
+    /// Add a new dynamic virtual camera and persist `config.toml`.
+    pub fn add_virtual_camera(&self, name: String) {
+        let _ = self.tx.send(BackendRequest::AddVirtualCamera { name });
+    }
+
+    /// Update an existing virtual camera's name, enabled state, or output resolution.
+    pub fn update_virtual_camera(
+        &self,
+        id: Uuid,
+        name: String,
+        enabled: bool,
+        output_resolution: Option<(u32, u32)>,
+    ) {
+        let _ = self.tx.send(BackendRequest::UpdateVirtualCamera {
+            id,
+            name,
+            enabled,
+            output_resolution,
+        });
+    }
+
+    /// Remove a dynamic virtual camera (primary camera cannot be removed).
+    pub fn remove_virtual_camera(&self, id: Uuid) {
+        let _ = self.tx.send(BackendRequest::RemoveVirtualCamera { id });
     }
 
     /// Trigger an immediate status + image settings refresh.
@@ -535,6 +588,7 @@ impl BackendRuntime {
     /// and start polling/serving immediately.
     pub fn start(mut config: Config, config_path: PathBuf, store: ShotStore) -> Result<Self> {
         let active_camera_id = config.ensure_cameras();
+        config.ensure_virtual_cameras();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<BackendHandle>>(1);
 
         let thread = std::thread::Builder::new()
@@ -742,6 +796,9 @@ fn build_camera_summaries(
                 camera_name: st.and_then(|s| s.camera_name.clone()),
                 preview_device: cam.preview_device.clone(),
                 preview_resolution: cam.preview_resolution,
+                capture_resolution: cam.capture_resolution,
+                capture_fps: cam.capture_fps,
+                lock_capture_config: cam.lock_capture_config,
             }
         })
         .collect()
@@ -3055,22 +3112,103 @@ async fn run_backend_loop(
                             eng.sync_config_to_snapshot(&cfg);
                         });
                     }
-                    BackendRequest::SetPreviewPrefs {
+                    BackendRequest::SetCapturePrefs {
                         camera_id,
                         device,
-                        resolution,
+                        preview_resolution,
+                        capture_resolution,
+                        capture_fps,
+                        lock_capture_config,
                     } => {
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
                             let mut cfg = eng.config.lock().await;
                             if let Some(cam) = cfg.camera_by_id_mut(camera_id) {
                                 cam.preview_device = device;
-                                cam.preview_resolution = resolution;
+                                cam.preview_resolution = preview_resolution;
+                                cam.capture_resolution = capture_resolution;
+                                cam.capture_fps = capture_fps;
+                                cam.lock_capture_config = lock_capture_config;
                             }
                             if let Err(err) = cfg.save(&eng.config_path) {
-                                tracing::warn!("failed to save preview preferences: {err}");
+                                tracing::warn!("failed to save capture preferences: {err}");
                             }
                             eng.sync_config_to_snapshot(&cfg);
+                        });
+                    }
+                    BackendRequest::AddVirtualCamera { name } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            let mut cfg = eng.config.lock().await;
+                            cfg.ensure_virtual_cameras();
+                            if cfg.virtual_cameras.len() >= MAX_VIRTUAL_CAMERAS {
+                                eng.set_banner(
+                                    true,
+                                    format!("Maximum of {MAX_VIRTUAL_CAMERAS} virtual cameras reached"),
+                                );
+                                return;
+                            }
+                            let trimmed = name.trim();
+                            let label = if trimmed.is_empty() {
+                                format!("Nadir Camera {}", cfg.virtual_cameras.len() + 1)
+                            } else {
+                                trimmed.to_owned()
+                            };
+                            cfg.virtual_cameras.push(VirtualCameraConfig::new(label.clone()));
+                            if let Err(err) = cfg.save(&eng.config_path) {
+                                eng.set_banner(true, format!("Failed to save virtual camera: {err}"));
+                            } else {
+                                eng.set_banner(false, format!("Added virtual camera \"{label}\""));
+                            }
+                            eng.sync_config_to_snapshot(&cfg);
+                        });
+                    }
+                    BackendRequest::UpdateVirtualCamera {
+                        id,
+                        name,
+                        enabled,
+                        output_resolution,
+                    } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            let mut cfg = eng.config.lock().await;
+                            cfg.ensure_virtual_cameras();
+                            if let Some(vc) = cfg.virtual_cameras.iter_mut().find(|v| v.id == id) {
+                                let trimmed = name.trim();
+                                if !trimmed.is_empty() {
+                                    vc.name = trimmed.to_owned();
+                                }
+                                vc.enabled = enabled;
+                                vc.output_resolution = output_resolution;
+                            }
+                            if let Err(err) = cfg.save(&eng.config_path) {
+                                tracing::warn!("failed to save virtual camera config: {err}");
+                            }
+                            eng.sync_config_to_snapshot(&cfg);
+                        });
+                    }
+                    BackendRequest::RemoveVirtualCamera { id } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            if id == DEFAULT_VIRTUAL_CAMERA_ID {
+                                eng.set_banner(
+                                    true,
+                                    "Primary virtual camera cannot be removed (you can disable or rename it)".to_owned(),
+                                );
+                                return;
+                            }
+                            let mut cfg = eng.config.lock().await;
+                            cfg.ensure_virtual_cameras();
+                            let before = cfg.virtual_cameras.len();
+                            cfg.virtual_cameras.retain(|v| v.id != id);
+                            if cfg.virtual_cameras.len() != before {
+                                if let Err(err) = cfg.save(&eng.config_path) {
+                                    eng.set_banner(true, format!("Failed to save virtual camera removal: {err}"));
+                                } else {
+                                    eng.set_banner(false, "Removed virtual camera".to_owned());
+                                }
+                                eng.sync_config_to_snapshot(&cfg);
+                            }
                         });
                     }
                     BackendRequest::Protocol {

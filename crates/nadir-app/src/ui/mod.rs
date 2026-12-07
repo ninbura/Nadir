@@ -25,7 +25,7 @@ use gpui_kit::{
     Styled as _, StyledImage as _, Subscription, Task, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, img, point, px, rgb, rgba,
 };
-use nadir_core::AppTheme;
+use nadir_core::{AppTheme, DEFAULT_VIRTUAL_CAMERA_ID, MAX_VIRTUAL_CAMERAS, VirtualCameraConfig};
 use nadir_protocol::{
     AntiFlickerMode, AxisLock, Command, ExposureSettings, FocusSettings, ImageSettings, NudgeAxis,
     Orientation, PAN_LIMIT_DEG, PictureSettings, PowerState, ROLL_BIAS_MAX, ROLL_BIAS_MIN,
@@ -35,10 +35,14 @@ use uuid::Uuid;
 
 use crate::backend::{AppSnapshot, BackendHandle, UI_CALLER_ID};
 use crate::preview::{
-    PreviewHandle, PreviewSnapshot, build_resolution_choices, format_resolution_label,
+    CaptureLockState, CaptureStartParams, ExtensionState, PreviewHandle, PreviewSnapshot,
+    STANDARD_CAPTURE_FPS, STANDARD_VCAM_RESOLUTIONS, build_capture_resolution_choices,
+    build_resolution_choices, format_resolution_label, short_resolution_label,
 };
 use crate::ui::joystick::VirtualJoystick;
-use crate::ui::preview_panel::{PreviewWindowView, UNIFIED_TITLE_BAR_HEIGHT_PX};
+use crate::ui::preview_panel::{
+    PreviewWindowView, UNIFIED_TITLE_BAR_HEIGHT_PX, format_capture_badge,
+};
 use crate::ui::theme::apply_nadir_theme;
 
 const NUDGE_STEPS_DEG: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
@@ -60,6 +64,8 @@ pub struct NadirView {
     /// Last `RenderImage` actually painted inline by this window, dropped cleanly from GPU atlas on swap.
     rendered_preview_frame: Option<Arc<RenderImage>>,
     last_preview_seq: u64,
+    last_preview_meta_seq: u64,
+    last_synced_vcams: Vec<VirtualCameraConfig>,
     active_theme: AppTheme,
     /// Value snapshot when each numeric input received focus so untouched Blur events never fire commands.
     focus_values: HashMap<&'static str, String>,
@@ -83,6 +89,11 @@ pub struct NadirView {
     editing_cam_id: Option<Uuid>,
     edit_cam_name_input: Entity<InputState>,
     edit_cam_ip_input: Entity<InputState>,
+
+    // Virtual camera manager inputs
+    new_vcam_name_input: Entity<InputState>,
+    editing_vcam_id: Option<Uuid>,
+    edit_vcam_name_input: Entity<InputState>,
 
     // Shots state
     shot_name_input: Entity<InputState>,
@@ -219,6 +230,11 @@ impl NadirView {
         let edit_cam_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Camera name"));
         let edit_cam_ip_input = cx.new(|cx| InputState::new(window, cx).placeholder("IP address"));
+        let new_vcam_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Virtual camera name (e.g. Nadir Discord)")
+        });
+        let edit_vcam_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Virtual camera name"));
 
         let shot_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New shot name…"));
@@ -733,6 +749,10 @@ impl NadirView {
         });
 
         let last_preview_seq = preview_snapshot.frame_seq;
+        let last_preview_meta_seq = preview_snapshot.meta_seq;
+        let last_synced_vcams = snapshot.config.virtual_cameras.clone();
+        // Sync persisted virtual camera roster to macOS CMIOExtension on launch (no-op if not installed yet).
+        preview.sync_virtual_cameras(last_synced_vcams.clone());
 
         Self {
             backend,
@@ -741,6 +761,8 @@ impl NadirView {
             preview_snapshot,
             rendered_preview_frame: None,
             last_preview_seq,
+            last_preview_meta_seq,
+            last_synced_vcams,
             active_theme,
             focus_values: HashMap::new(),
             pan_tilt_dirty: false,
@@ -758,6 +780,9 @@ impl NadirView {
             editing_cam_id: None,
             edit_cam_name_input,
             edit_cam_ip_input,
+            new_vcam_name_input,
+            editing_vcam_id: None,
+            edit_vcam_name_input,
             shot_name_input,
             rename_input,
             renaming_shot_id: None,
@@ -938,37 +963,100 @@ impl NadirView {
         cx.notify();
     }
 
-    fn preferred_preview_for_active(&self) -> (Option<String>, Option<(u32, u32)>) {
-        if let Some(cam) = self
+    fn preferred_capture_params_for_active(&self, preview_enabled: bool) -> CaptureStartParams {
+        let cam = self
             .snapshot
             .cameras
             .iter()
-            .find(|c| c.id == self.snapshot.active_camera_id)
-        {
-            (
-                cam.preview_device
-                    .clone()
-                    .or_else(|| self.preview_snapshot.selected_device.clone()),
-                cam.preview_resolution
-                    .or(self.preview_snapshot.target_resolution),
-            )
-        } else {
-            (
-                self.preview_snapshot.selected_device.clone(),
-                self.preview_snapshot.target_resolution,
-            )
+            .find(|c| c.id == self.snapshot.active_camera_id);
+        let device = cam
+            .and_then(|c| c.preview_device.clone())
+            .or_else(|| self.preview_snapshot.selected_device.clone());
+        let preview_resolution = cam
+            .and_then(|c| c.preview_resolution)
+            .or(self.preview_snapshot.target_resolution);
+        let capture_resolution = cam
+            .and_then(|c| c.capture_resolution)
+            .or(self.preview_snapshot.capture_resolution);
+        let capture_fps = cam
+            .and_then(|c| c.capture_fps)
+            .or(self.preview_snapshot.target_fps);
+        let lock_config = cam
+            .map(|c| c.lock_capture_config)
+            .unwrap_or(self.preview_snapshot.lock_capture_config);
+        CaptureStartParams {
+            device,
+            capture_resolution,
+            capture_fps,
+            lock_config,
+            preview_enabled,
+            preview_resolution,
+            virtual_cameras: self.snapshot.config.virtual_cameras.clone(),
         }
     }
 
-    fn start_preview_with(&mut self, device: Option<String>, res: Option<(u32, u32)>) {
-        self.backend
-            .set_preview_prefs(self.snapshot.active_camera_id, device.clone(), res);
-        self.preview.start(device, res);
+    fn restart_capture_with(
+        &mut self,
+        device: Option<String>,
+        capture_resolution: Option<(u32, u32)>,
+        capture_fps: Option<u32>,
+        lock_config: bool,
+        preview_resolution: Option<(u32, u32)>,
+        preview_enabled: bool,
+    ) {
+        self.backend.set_capture_prefs(
+            self.snapshot.active_camera_id,
+            device.clone(),
+            preview_resolution,
+            capture_resolution,
+            capture_fps,
+            lock_config,
+        );
+        self.preview.start_capture(CaptureStartParams {
+            device,
+            capture_resolution,
+            capture_fps,
+            lock_config,
+            preview_enabled,
+            preview_resolution,
+            virtual_cameras: self.snapshot.config.virtual_cameras.clone(),
+        });
+    }
+
+    fn update_preview_scale(&mut self, preview_resolution: Option<(u32, u32)>) {
+        self.backend.set_capture_prefs(
+            self.snapshot.active_camera_id,
+            self.preview_snapshot.selected_device.clone(),
+            preview_resolution,
+            self.preview_snapshot.capture_resolution,
+            self.preview_snapshot.target_fps,
+            self.preview_snapshot.lock_capture_config,
+        );
+        let preview_active = self.preview_visible || self.preview_popped.load(Ordering::Acquire);
+        self.preview.update_outputs(
+            preview_active,
+            preview_resolution,
+            self.snapshot.config.virtual_cameras.clone(),
+        );
+    }
+
+    fn toggle_capture_lock_mode(&mut self) {
+        let next_lock = !self.preview_snapshot.lock_capture_config;
+        self.backend.set_capture_prefs(
+            self.snapshot.active_camera_id,
+            self.preview_snapshot.selected_device.clone(),
+            self.preview_snapshot.target_resolution,
+            self.preview_snapshot.capture_resolution,
+            self.preview_snapshot.target_fps,
+            next_lock,
+        );
+        if self.preview_snapshot.running {
+            self.preview.set_lock_config(next_lock);
+        }
     }
 
     fn toggle_inline_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview_popped.load(Ordering::Acquire) {
-            // Focus existing pop-out window or dock back.
             self.preview_visible = true;
             if let Some(handle) = self.popout_window.take() {
                 let _ = cx.update_window(handle, |_, window, _| {
@@ -981,11 +1069,30 @@ impl NadirView {
         }
         if self.preview_visible {
             self.preview_visible = false;
-            self.preview.stop();
+            if self.preview_snapshot.running
+                && !self.preview_snapshot.active_virtual_cameras.is_empty()
+            {
+                // Keep feeding active virtual cameras in background while dropping preview overhead.
+                self.preview.update_outputs(
+                    false,
+                    self.preview_snapshot.target_resolution,
+                    self.snapshot.config.virtual_cameras.clone(),
+                );
+            } else {
+                self.preview.stop();
+            }
         } else {
             self.preview_visible = true;
-            let (dev, res) = self.preferred_preview_for_active();
-            self.preview.start(dev, res);
+            if self.preview_snapshot.running {
+                self.preview.update_outputs(
+                    true,
+                    self.preview_snapshot.target_resolution,
+                    self.snapshot.config.virtual_cameras.clone(),
+                );
+            } else {
+                let params = self.preferred_capture_params_for_active(true);
+                self.preview.start_capture(params);
+            }
         }
         cx.notify();
     }
@@ -1001,8 +1108,14 @@ impl NadirView {
         }
 
         if !self.preview_snapshot.running {
-            let (dev, res) = self.preferred_preview_for_active();
-            self.preview.start(dev, res);
+            let params = self.preferred_capture_params_for_active(true);
+            self.preview.start_capture(params);
+        } else {
+            self.preview.update_outputs(
+                true,
+                self.preview_snapshot.target_resolution,
+                self.snapshot.config.virtual_cameras.clone(),
+            );
         }
 
         self.preview_visible = false;
@@ -1063,6 +1176,14 @@ impl NadirView {
             self.popout_window = None;
             if self.preview_dock_requested.swap(false, Ordering::AcqRel) {
                 self.preview_visible = true;
+            } else if self.preview_snapshot.running
+                && !self.preview_snapshot.active_virtual_cameras.is_empty()
+            {
+                self.preview.update_outputs(
+                    false,
+                    self.preview_snapshot.target_resolution,
+                    self.snapshot.config.virtual_cameras.clone(),
+                );
             } else {
                 // User closed the pop-out window directly: stop stream so camera LED turns off.
                 self.preview.stop();
@@ -1070,15 +1191,19 @@ impl NadirView {
             changed = true;
         }
 
+        let next_prev = self.preview.snapshot();
+        let meta_changed = next_prev.meta_seq != self.last_preview_meta_seq
+            || next_prev.running != self.preview_snapshot.running
+            || next_prev.selected_device != self.preview_snapshot.selected_device
+            || next_prev.target_resolution != self.preview_snapshot.target_resolution
+            || next_prev.capture_resolution != self.preview_snapshot.capture_resolution
+            || next_prev.target_fps != self.preview_snapshot.target_fps
+            || next_prev.lock_state != self.preview_snapshot.lock_state
+            || next_prev.error != self.preview_snapshot.error
+            || next_prev.devices != self.preview_snapshot.devices;
+
         if self.preview_visible && !is_popped {
-            let next_prev = self.preview.snapshot();
-            if next_prev.frame_seq != self.last_preview_seq
-                || next_prev.running != self.preview_snapshot.running
-                || next_prev.selected_device != self.preview_snapshot.selected_device
-                || next_prev.target_resolution != self.preview_snapshot.target_resolution
-                || next_prev.error != self.preview_snapshot.error
-                || next_prev.devices != self.preview_snapshot.devices
-            {
+            if next_prev.frame_seq != self.last_preview_seq || meta_changed {
                 if let Some(old) = self.rendered_preview_frame.take() {
                     let same = next_prev
                         .latest_frame
@@ -1090,11 +1215,19 @@ impl NadirView {
                 }
                 self.rendered_preview_frame = next_prev.latest_frame.clone();
                 self.last_preview_seq = next_prev.frame_seq;
+                self.last_preview_meta_seq = next_prev.meta_seq;
                 self.preview_snapshot = next_prev;
                 changed = true;
             }
-        } else if let Some(old) = self.rendered_preview_frame.take() {
-            cx.drop_image(old, Some(window));
+        } else {
+            if let Some(old) = self.rendered_preview_frame.take() {
+                cx.drop_image(old, Some(window));
+            }
+            if meta_changed {
+                self.last_preview_meta_seq = next_prev.meta_seq;
+                self.preview_snapshot = next_prev;
+                changed = true;
+            }
         }
 
         let next = self.backend.snapshot();
@@ -1113,6 +1246,21 @@ impl NadirView {
             if next.config.theme != self.active_theme {
                 self.active_theme = next.config.theme;
                 apply_nadir_theme(self.active_theme, cx);
+            }
+
+            if next.config.virtual_cameras != self.last_synced_vcams {
+                self.last_synced_vcams = next.config.virtual_cameras.clone();
+                self.preview
+                    .sync_virtual_cameras(self.last_synced_vcams.clone());
+                if self.preview_snapshot.running {
+                    let preview_active =
+                        self.preview_visible || self.preview_popped.load(Ordering::Acquire);
+                    self.preview.update_outputs(
+                        preview_active,
+                        self.preview_snapshot.target_resolution,
+                        self.last_synced_vcams.clone(),
+                    );
+                }
             }
 
             self.joystick.update(cx, |stick, cx| {
@@ -1810,6 +1958,7 @@ impl NadirView {
         if !self.menu_open {
             return None;
         }
+        let vcam_card = self.render_virtual_cameras_card(cx);
         let theme = cx.theme();
         let cfg = &self.snapshot.config;
         let gp = &self.snapshot.gamepad;
@@ -2231,6 +2380,8 @@ impl NadirView {
                                                 ),
                                         ),
                                 )
+                                // Virtual Cameras (macOS CMIOExtension) card
+                                .child(vcam_card)
                                 // Active camera motion preferences
                                 .child(
                                     div()
@@ -3010,6 +3161,332 @@ impl NadirView {
             .child(list)
     }
 
+    fn render_virtual_cameras_card(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let snap = &self.preview_snapshot;
+        let ext = &snap.extension_status;
+        let vcams = &self.snapshot.config.virtual_cameras;
+
+        let (ext_badge, ext_dot) = match ext.state {
+            ExtensionState::Active => ("Active", rgb(0x22c55e)),
+            ExtensionState::Installing => ("Installing…", rgb(0x38bdf8)),
+            ExtensionState::NeedsApproval => ("Needs Approval", rgb(0xf59e0b)),
+            ExtensionState::NotInstalled => ("Not Installed", rgb(0x64748b)),
+            ExtensionState::Error => ("Error", rgb(0xef4444)),
+            ExtensionState::Unknown => {
+                if snap.using_native_mac_helper {
+                    ("Checking…", rgb(0x64748b))
+                } else {
+                    ("App Bundle Required", rgb(0x64748b))
+                }
+            }
+        };
+
+        let mut list = div().flex().flex_col().gap_1p5();
+        for vc in vcams {
+            let vc_id = vc.id;
+            let vc_name = vc.name.clone();
+            let vc_enabled = vc.enabled;
+            let vc_res = vc.output_resolution;
+            let is_primary = vc_id == DEFAULT_VIRTUAL_CAMERA_ID;
+            let is_editing = self.editing_vcam_id == Some(vc_id);
+            let is_live = snap
+                .active_virtual_cameras
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&vc_id.to_string()));
+            let dot = if is_live {
+                rgb(0x22c55e)
+            } else if vc_enabled {
+                rgb(0x38bdf8)
+            } else {
+                rgb(0x64748b)
+            };
+
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .p_2()
+                .rounded_md()
+                .bg(theme.background)
+                .border_1()
+                .border_color(if is_live { theme.primary } else { theme.border });
+
+            if is_editing {
+                let enabled_copy = vc_enabled;
+                row = row
+                    .child(Input::new(&self.edit_vcam_name_input).xsmall())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(SharedString::from(format!("save-vcam-{vc_id}")))
+                                    .xsmall()
+                                    .primary()
+                                    .label("Save")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next_name = this
+                                            .edit_vcam_name_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_owned();
+                                        this.backend.update_virtual_camera(
+                                            vc_id,
+                                            next_name,
+                                            enabled_copy,
+                                            vc_res,
+                                        );
+                                        this.editing_vcam_id = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("cancel-vcam-{vc_id}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.editing_vcam_id = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+            } else {
+                let name_for_toggle = vc_name.clone();
+                let name_for_edit = vc_name.clone();
+                let mut res_row = div().flex().flex_wrap().items_center().gap_1();
+                {
+                    let n = vc_name.clone();
+                    let mut b = Button::new(SharedString::from(format!("vcam-res-match-{vc_id}")))
+                        .xsmall()
+                        .label("Match")
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.backend
+                                .update_virtual_camera(vc_id, n.clone(), vc_enabled, None);
+                        }));
+                    if vc_res.is_none() {
+                        b = b.primary();
+                    }
+                    res_row = res_row.child(b);
+                }
+                for (w, h) in STANDARD_VCAM_RESOLUTIONS {
+                    let n = vc_name.clone();
+                    let mut b =
+                        Button::new(SharedString::from(format!("vcam-res-{w}x{h}-{vc_id}")))
+                            .xsmall()
+                            .label(short_resolution_label((w, h)))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.backend.update_virtual_camera(
+                                    vc_id,
+                                    n.clone(),
+                                    vc_enabled,
+                                    Some((w, h)),
+                                );
+                            }));
+                    if vc_res == Some((w, h)) {
+                        b = b.primary();
+                    }
+                    res_row = res_row.child(b);
+                }
+
+                let mut actions = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child({
+                        let mut b = Button::new(SharedString::from(format!("vcam-toggle-{vc_id}")))
+                            .xsmall()
+                            .label(if vc_enabled { "On" } else { "Off" })
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.backend.update_virtual_camera(
+                                    vc_id,
+                                    name_for_toggle.clone(),
+                                    !vc_enabled,
+                                    vc_res,
+                                );
+                            }));
+                        if vc_enabled {
+                            b = b.primary();
+                        }
+                        b
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("vcam-rename-{vc_id}")))
+                            .xsmall()
+                            .ghost()
+                            .label("Rename")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.editing_vcam_id = Some(vc_id);
+                                this.edit_vcam_name_input.update(cx, |s, cx| {
+                                    s.set_value(name_for_edit.clone(), window, cx);
+                                });
+                                cx.notify();
+                            })),
+                    );
+                if !is_primary {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("vcam-del-{vc_id}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(Icon::new(IconName::X))
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.backend.remove_virtual_camera(vc_id);
+                            })),
+                    );
+                }
+
+                row = row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(div().size(px(7.0)).rounded_full().bg(dot))
+                                    .child(div().text_xs().font_semibold().child(vc_name)),
+                            )
+                            .child(actions),
+                    )
+                    .child(res_row);
+            }
+
+            list = list.child(row);
+        }
+
+        let can_add = vcams.len() < MAX_VIRTUAL_CAMERAS;
+        let feed_btn = if snap.running {
+            Button::new("vcam-stop-feed")
+                .xsmall()
+                .label("Stop Feed")
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.preview.stop();
+                }))
+        } else {
+            Button::new("vcam-start-feed")
+                .xsmall()
+                .primary()
+                .label("Start Feed")
+                .on_click(cx.listener(|this, _, _, _| {
+                    let preview_active =
+                        this.preview_visible || this.preview_popped.load(Ordering::Acquire);
+                    let params = this.preferred_capture_params_for_active(preview_active);
+                    this.preview.start_capture(params);
+                }))
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5()
+            .rounded_md()
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().font_semibold().child("Virtual Cameras"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().size(px(7.0)).rounded_full().bg(ext_dot))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(ext_badge),
+                            ),
+                    ),
+            )
+            .children(ext.message.as_ref().map(|msg| {
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(msg.clone())
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Changing capture resolution or FPS refreshes virtual camera formats for connected apps."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("vcam-activate-ext")
+                            .xsmall()
+                            .primary()
+                            .label(if ext.state == ExtensionState::Active {
+                                "Re-activate Extension"
+                            } else {
+                                "Activate Extension"
+                            })
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.preview.install_extension();
+                            })),
+                    )
+                    .child(
+                        Button::new("vcam-refresh-ext")
+                            .xsmall()
+                            .ghost()
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.preview.refresh_extension_status();
+                                this.preview.sync_virtual_cameras(
+                                    this.snapshot.config.virtual_cameras.clone(),
+                                );
+                            })),
+                    )
+                    .child(feed_btn),
+            )
+            .child(list)
+            .children(can_add.then(|| {
+                div()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.new_vcam_name_input).xsmall()),
+                    )
+                    .child(
+                        Button::new("add-vcam-btn")
+                            .xsmall()
+                            .primary()
+                            .icon(Icon::new(IconName::Plus))
+                            .label("Add")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let name =
+                                    this.new_vcam_name_input.read(cx).value().trim().to_owned();
+                                this.backend.add_virtual_camera(name);
+                                this.new_vcam_name_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                            })),
+                    )
+            }))
+    }
+
     fn render_inline_preview_card(
         &self,
         cx: &mut Context<Self>,
@@ -3020,26 +3497,139 @@ impl NadirView {
         let theme = cx.theme();
         let snap = &self.preview_snapshot;
         let current_device = snap.selected_device.clone();
+        let current_cap_res = snap.capture_resolution;
+        let current_fps = snap.target_fps;
+        let current_lock = snap.lock_capture_config;
         let current_res = snap.target_resolution;
+        let cap_choices = build_capture_resolution_choices(&snap.supported_resolutions);
         let res_choices = build_resolution_choices(&snap.supported_resolutions);
 
-        let meta_badge = match (snap.source_resolution, snap.render_resolution) {
-            (Some((sw, sh)), Some((rw, rh))) if (sw, sh) != (rw, rh) => {
-                format!("{sw}×{sh} → {rw}×{rh} · {:.0} fps", snap.fps)
-            }
-            (_, Some((rw, rh))) => format!("{rw}×{rh} · {:.0} fps", snap.fps),
-            _ if snap.running => "Starting stream…".to_owned(),
-            _ => "Stopped".to_owned(),
-        };
+        let meta_badge = format_capture_badge(snap);
 
-        let mut res_row = div().flex().flex_wrap().items_center().gap_1();
+        // Capture resolution + FPS + lock mode controls
+        let mut capture_row = div().flex().flex_wrap().items_center().gap_1().child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Capture:"),
+        );
         {
             let dev = current_device.clone();
+            let mut b = Button::new("inline-cap-auto")
+                .xsmall()
+                .label("Auto")
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.restart_capture_with(
+                        dev.clone(),
+                        None,
+                        current_fps,
+                        current_lock,
+                        current_res,
+                        true,
+                    );
+                }));
+            if current_cap_res.is_none() {
+                b = b.primary();
+            }
+            capture_row = capture_row.child(b);
+        }
+        for (w, h) in cap_choices {
+            let dev = current_device.clone();
+            let mut b = Button::new(SharedString::from(format!("inline-cap-{w}x{h}")))
+                .xsmall()
+                .label(short_resolution_label((w, h)))
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.restart_capture_with(
+                        dev.clone(),
+                        Some((w, h)),
+                        current_fps,
+                        current_lock,
+                        current_res,
+                        true,
+                    );
+                }));
+            if current_cap_res == Some((w, h)) {
+                b = b.primary();
+            }
+            capture_row = capture_row.child(b);
+        }
+
+        capture_row = capture_row.child(
+            div()
+                .pl_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("FPS:"),
+        );
+        {
+            let dev = current_device.clone();
+            let mut b = Button::new("inline-fps-auto")
+                .xsmall()
+                .label("Auto")
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.restart_capture_with(
+                        dev.clone(),
+                        current_cap_res,
+                        None,
+                        current_lock,
+                        current_res,
+                        true,
+                    );
+                }));
+            if current_fps.is_none() {
+                b = b.primary();
+            }
+            capture_row = capture_row.child(b);
+        }
+        for fps in STANDARD_CAPTURE_FPS {
+            let dev = current_device.clone();
+            let mut b = Button::new(SharedString::from(format!("inline-fps-{fps}")))
+                .xsmall()
+                .label(format!("{fps}"))
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.restart_capture_with(
+                        dev.clone(),
+                        current_cap_res,
+                        Some(fps),
+                        current_lock,
+                        current_res,
+                        true,
+                    );
+                }));
+            if current_fps == Some(fps) {
+                b = b.primary();
+            }
+            capture_row = capture_row.child(b);
+        }
+        {
+            let mut lock_btn = Button::new("inline-lock-config")
+                .xsmall()
+                .label(if current_lock {
+                    "Lock: Strict"
+                } else {
+                    "Lock: Coop"
+                })
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.toggle_capture_lock_mode();
+                }));
+            if current_lock {
+                lock_btn = lock_btn.primary();
+            }
+            capture_row = capture_row.child(lock_btn);
+        }
+
+        let mut res_row = div().flex().flex_wrap().items_center().gap_1().child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Preview:"),
+        );
+        {
             let mut b = Button::new("inline-res-native")
                 .xsmall()
                 .label("Native")
-                .on_click(cx.listener(move |this, _, _, _| {
-                    this.start_preview_with(dev.clone(), None);
+                .on_click(cx.listener(|this, _, _, _| {
+                    this.update_preview_scale(None);
                 }));
             if current_res.is_none() {
                 b = b.primary();
@@ -3047,20 +3637,11 @@ impl NadirView {
             res_row = res_row.child(b);
         }
         for (w, h) in res_choices {
-            let dev = current_device.clone();
-            let label = match (w, h) {
-                (640, 360) => "360p".to_owned(),
-                (1280, 720) => "720p".to_owned(),
-                (1920, 1080) => "1080p".to_owned(),
-                (2560, 1440) => "1440p".to_owned(),
-                (3840, 2160) => "4K".to_owned(),
-                _ => format!("{w}×{h}"),
-            };
             let mut b = Button::new(SharedString::from(format!("inline-res-{w}x{h}")))
                 .xsmall()
-                .label(label)
+                .label(short_resolution_label((w, h)))
                 .on_click(cx.listener(move |this, _, _, _| {
-                    this.start_preview_with(dev.clone(), Some((w, h)));
+                    this.update_preview_scale(Some((w, h)));
                 }));
             if current_res == Some((w, h)) {
                 b = b.primary();
@@ -3076,13 +3657,29 @@ impl NadirView {
                 .xsmall()
                 .label(name.clone())
                 .on_click(cx.listener(move |this, _, _, _| {
-                    this.start_preview_with(Some(name_click.clone()), current_res);
+                    this.restart_capture_with(
+                        Some(name_click.clone()),
+                        current_cap_res,
+                        current_fps,
+                        current_lock,
+                        current_res,
+                        true,
+                    );
                 }));
             if active {
                 b = b.primary();
             }
             dev_row = dev_row.child(b);
         }
+
+        let warning_el = snap.warning.as_ref().map(|warn| {
+            let col = if snap.lock_state == CaptureLockState::ExternalLock {
+                rgb(0xf59e0b).into()
+            } else {
+                theme.muted_foreground
+            };
+            div().text_xs().text_color(col).child(warn.clone())
+        });
 
         let viewport = if let Some(frame) = &self.rendered_preview_frame {
             div()
@@ -3103,8 +3700,8 @@ impl NadirView {
             let msg = snap.error.clone().unwrap_or_else(|| {
                 if snap.running {
                     format!(
-                        "Waiting for frames at {}…",
-                        format_resolution_label(current_res)
+                        "Waiting for frames ({})…",
+                        format_resolution_label(current_cap_res)
                     )
                 } else {
                     "Click Start to stream the UVC feed.".to_owned()
@@ -3157,6 +3754,16 @@ impl NadirView {
                                 .items_center()
                                 .gap_1()
                                 .child(
+                                    Button::new("inline-prev-vcams")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Virtual Cams")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.menu_open = true;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
                                     Button::new("inline-prev-refresh")
                                         .xsmall()
                                         .ghost()
@@ -3179,7 +3786,14 @@ impl NadirView {
                                         .primary()
                                         .label("Start")
                                         .on_click(cx.listener(move |this, _, _, _| {
-                                            this.start_preview_with(dev.clone(), current_res);
+                                            this.restart_capture_with(
+                                                dev.clone(),
+                                                current_cap_res,
+                                                current_fps,
+                                                current_lock,
+                                                current_res,
+                                                true,
+                                            );
                                         }))
                                 })
                                 .child(
@@ -3202,6 +3816,7 @@ impl NadirView {
                                 ),
                         ),
                 )
+                .children(warning_el)
                 .child(viewport)
                 .child(
                     div()
@@ -3209,6 +3824,7 @@ impl NadirView {
                         .flex_col()
                         .gap_1()
                         .child(dev_row)
+                        .child(capture_row)
                         .child(res_row),
                 ),
         )

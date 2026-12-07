@@ -4,6 +4,8 @@ mod backend;
 mod convert;
 mod gamepad;
 mod instance;
+#[cfg(target_os = "macos")]
+mod mac_capture;
 mod preview;
 mod server;
 mod ui;
@@ -117,6 +119,7 @@ fn main() -> Result<()> {
     let mut config = Config::load(&config_path)
         .with_context(|| format!("loading config from {}", config_path.display()))?;
     config.ensure_cameras();
+    config.ensure_virtual_cameras();
     config
         .apply_env()
         .context("applying environment overrides")?;

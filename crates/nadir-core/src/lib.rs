@@ -9,7 +9,11 @@ pub mod shot;
 pub mod visca;
 pub mod ws;
 
-pub use config::{AppTheme, CameraProfile, Config};
+pub use config::{
+    AppTheme, CameraProfile, Config, DEFAULT_VIRTUAL_CAMERA_ID,
+    DEFAULT_VIRTUAL_CAMERA_SINK_STREAM_ID, DEFAULT_VIRTUAL_CAMERA_SOURCE_STREAM_ID,
+    MAX_VIRTUAL_CAMERAS, VirtualCameraConfig,
+};
 pub use error::{Error, Result};
 pub use http::{
     CameraPreset, DeviceInfo, ExposureSettings, FocusSettings, GimbalTelemetry, HttpClient,
