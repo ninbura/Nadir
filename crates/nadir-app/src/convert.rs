@@ -148,6 +148,7 @@ pub fn linked_pose_to_wire(v: &CoreLinkedPose) -> LinkedCameraPose {
         zoom: v.zoom,
         roll_bias: v.roll_bias,
         roll_joint_deg: v.roll_joint_deg,
+        roll_encoder_trim: v.roll_encoder_trim,
         exposure: v.exposure.as_ref().map(exposure_to_wire),
         white_balance: v.white_balance.as_ref().map(white_balance_to_wire),
         focus: v.focus.as_ref().map(focus_to_wire),
@@ -164,6 +165,7 @@ pub fn shot_to_wire(v: &CoreShot) -> Shot {
         zoom: v.zoom,
         roll_bias: v.roll_bias,
         roll_joint_deg: v.roll_joint_deg,
+        roll_encoder_trim: v.roll_encoder_trim,
         exposure: v.exposure.as_ref().map(exposure_to_wire),
         white_balance: v.white_balance.as_ref().map(white_balance_to_wire),
         focus: v.focus.as_ref().map(focus_to_wire),
@@ -239,6 +241,7 @@ mod tests {
             zoom: 2.4,
             roll_bias: -1.5,
             roll_joint_deg: Some(-2.0),
+            roll_encoder_trim: Some(false),
             exposure: Some(CoreExposure {
                 auto: true,
                 mode: 0,
@@ -264,6 +267,7 @@ mod tests {
         assert!(wire.validate().is_ok());
         assert_eq!(wire.id, shot.id);
         assert_eq!(wire.tilt_deg, -78.0);
+        assert_eq!(wire.roll_encoder_trim, Some(false));
 
         assert_eq!(anti_flicker_from_firmware(0), Some(AntiFlickerMode::Off));
         assert_eq!(anti_flicker_from_firmware(1), Some(AntiFlickerMode::Hz50));

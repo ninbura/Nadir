@@ -2802,6 +2802,26 @@ impl NadirView {
                 Some(cid) => cid == active_cam_id,
                 None => first_cam_id.is_none() || first_cam_id == Some(active_cam_id),
             };
+            let active_can_edit_roll_trim = active_is_primary || active_is_linked_secondary;
+            let (shot_roll_trim, has_roll_joint) = if active_is_linked_secondary {
+                shot.linked_poses
+                    .iter()
+                    .find(|p| p.camera_id == active_cam_id)
+                    .map(|p| (p.roll_encoder_trim, p.roll_joint_deg.is_some()))
+                    .unwrap_or((None, false))
+            } else {
+                (shot.roll_encoder_trim, shot.roll_joint_deg.is_some())
+            };
+            let next_roll_trim = match shot_roll_trim {
+                None => Some(false),
+                Some(false) if has_roll_joint => Some(true),
+                Some(false) | Some(true) => None,
+            };
+            let roll_trim_label = match shot_roll_trim {
+                None => "Roll: Auto",
+                Some(false) => "Roll: Exact",
+                Some(true) => "Roll: Trim",
+            };
 
             let meta = format!(
                 "P {:+.1}°  T {:+.1}°  Z {:.2}x  R {:+.1}°{}",
@@ -3023,6 +3043,22 @@ impl NadirView {
                             });
                         })),
                 )
+                .children(active_can_edit_roll_trim.then(|| {
+                    let mut b = Button::new(SharedString::from(format!("roll-trim-{shot_id}")))
+                        .xsmall()
+                        .label(roll_trim_label)
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.backend.set_shot_roll_encoder_trim(
+                                shot_id,
+                                active_cam_id,
+                                next_roll_trim,
+                            );
+                        }));
+                    if shot_roll_trim.is_some() {
+                        b = b.primary();
+                    }
+                    b
+                }))
                 .child(
                     Button::new(SharedString::from(format!("up-{shot_id}")))
                         .xsmall()

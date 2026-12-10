@@ -78,7 +78,7 @@ Request a fresh `camera_status`, `active_shot`, and `moving` snapshot.
 
 ### Shots (Unlimited Presets)
 
-Nadir stores unlimited shots in software (not limited to the camera's 3 hardware slots or OBSBOT Center's ±60° tilt cap). Each shot has a stable UUID (`id`), pan/tilt/zoom/`roll_bias`, optional owning `camera_id`, optional `linked_poses` for synchronized multi-camera recalls, optional motor-encoder `roll_joint_deg`, and optional exposure/white balance/focus settings.
+Nadir stores unlimited shots in software (not limited to the camera's 3 hardware slots or OBSBOT Center's ±60° tilt cap). Each shot has a stable UUID (`id`), pan/tilt/zoom/`roll_bias`, optional owning `camera_id`, optional `linked_poses` for synchronized multi-camera recalls, optional motor-encoder `roll_joint_deg` and per-shot / per-linked-pose `roll_encoder_trim` override (absent/`null` = camera default, `false` = hold exact `roll_bias`, `true` = always trim when `roll_joint_deg` is saved; configured from the desktop app), and optional exposure/white balance/focus settings.
 
 #### `recall_shot`
 Recall a saved shot by UUID. Uses Nadir's hardware-verified motion sequence (optional fail-closed center-crossing arc over `(0°, -15°)`, final VISCA pan/tilt before zoom, simultaneous `roll_bias` with readback, and bounded motor-encoder roll trim).

@@ -840,6 +840,7 @@ mod tests {
             zoom: 2.4,
             roll_bias: -1.5,
             roll_joint_deg: Some(-2.1),
+            roll_encoder_trim: Some(false),
             exposure: Some(ExposureSettings {
                 auto: true,
                 mode: 0,

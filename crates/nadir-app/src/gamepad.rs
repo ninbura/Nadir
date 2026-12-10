@@ -1313,6 +1313,7 @@ mod tests {
             zoom: 1.0,
             roll_bias: 0.0,
             roll_joint_deg: None,
+            roll_encoder_trim: None,
             exposure: None,
             white_balance: None,
             focus: None,

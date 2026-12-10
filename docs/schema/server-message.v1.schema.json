@@ -505,6 +505,13 @@
           "minimum": -10.0,
           "type": "number"
         },
+        "roll_encoder_trim": {
+          "description": "Optional per-pose override for motor-encoder roll trim (absent/null = inherit camera default,\n`false` = hold exact `roll_bias`, `true` = always trim when `roll_joint_deg` is saved).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "roll_joint_deg": {
           "description": "Optional physical roll motor encoder angle (`x_joint_angle`) captured with the pose.",
           "format": "double",
@@ -812,6 +819,13 @@
           "maximum": 10.0,
           "minimum": -10.0,
           "type": "number"
+        },
+        "roll_encoder_trim": {
+          "description": "Optional per-shot override for motor-encoder roll trim (absent/null = inherit camera default,\n`false` = hold exact `roll_bias`, `true` = always trim when `roll_joint_deg` is saved).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "roll_joint_deg": {
           "description": "Optional physical roll motor encoder angle (`x_joint_angle`) captured with the shot.",
