@@ -3804,6 +3804,7 @@ impl NadirView {
             div()
                 .flex()
                 .flex_col()
+                .min_w_0()
                 .gap_2()
                 .p_2p5()
                 .rounded_md()
@@ -3815,23 +3816,29 @@ impl NadirView {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .min_w_0()
                         .gap_2()
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap_2()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .child(div().text_sm().font_semibold().child("Live Preview"))
                                 .child(
                                     div()
                                         .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
                                         .text_color(theme.muted_foreground)
+                                        .truncate()
                                         .child(meta_badge),
                                 ),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
                                 .child(
@@ -4050,6 +4057,7 @@ impl NadirView {
             .flex()
             .flex_col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .h_full()
             .p_3()

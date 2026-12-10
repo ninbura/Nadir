@@ -426,12 +426,24 @@ impl Render for PreviewWindowView {
                     .child(
                         div()
                             .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .items_center()
                             .gap_2()
-                            .child(div().text_sm().font_semibold().child("Live Preview"))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child("Live Preview"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
                                     .text_color(theme.muted_foreground)
                                     .child(meta_badge),
                             ),
@@ -439,6 +451,7 @@ impl Render for PreviewWindowView {
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1p5()
                             .child(
