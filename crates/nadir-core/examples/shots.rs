@@ -156,10 +156,14 @@ async fn main() -> Result<()> {
         } => {
             let ip = require_ip(args.ip)?;
             let store = ShotStore::open(&store_path)?;
-            let shot = store
+            let mut shot = store
                 .get_by_name(&name)
                 .with_context(|| format!("shot {name:?} not found in {}", store.path().display()))?
                 .clone();
+            if no_roll_trim {
+                // Explicit CLI --no-roll-trim overrides any saved per-shot roll_encoder_trim.
+                shot.roll_encoder_trim = Some(false);
+            }
 
             let ctrl = CameraController::connect(ip).await?;
             let opts = RecallOptions {

@@ -641,6 +641,7 @@ impl CameraController {
             zoom: clamp_zoom(zoom)?,
             roll_bias: clamp_roll_bias(roll_bias)?,
             roll_joint_deg,
+            roll_encoder_trim: None,
             exposure,
             white_balance,
             focus,
@@ -701,7 +702,7 @@ impl CameraController {
         let mut final_joint = None;
         let mut roll_trim_steps = 0;
 
-        if opts.roll_encoder_trim
+        if shot.effective_roll_encoder_trim(opts.roll_encoder_trim)
             && let Some(target_joint) = shot.roll_joint_deg
         {
             let deadband = if opts.roll_encoder_deadband_deg.is_finite() {

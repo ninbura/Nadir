@@ -26,6 +26,10 @@ pub struct LinkedCameraPose {
     /// Optional physical roll motor encoder angle (`x_joint_angle`) captured with the pose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll_joint_deg: Option<f64>,
+    /// Optional per-pose override for motor-encoder roll trim (`None` = inherit camera default,
+    /// `Some(false)` = hold exact `roll_bias`, `Some(true)` = always trim to `roll_joint_deg`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_encoder_trim: Option<bool>,
     /// Optional exposure settings to apply on recall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<ExposureSettings>,
@@ -74,6 +78,7 @@ impl LinkedCameraPose {
             zoom: self.zoom,
             roll_bias: self.roll_bias,
             roll_joint_deg: self.roll_joint_deg,
+            roll_encoder_trim: self.roll_encoder_trim,
             exposure: self.exposure.clone(),
             white_balance: self.white_balance.clone(),
             focus: self.focus.clone(),
@@ -104,6 +109,10 @@ pub struct Shot {
     /// When set, recall trims `roll_bias` to match this angle, cancelling cold-wake IMU drift.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll_joint_deg: Option<f64>,
+    /// Optional per-shot override for motor-encoder roll trim (`None` = inherit camera default,
+    /// `Some(false)` = hold exact `roll_bias`, `Some(true)` = always trim to `roll_joint_deg`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_encoder_trim: Option<bool>,
     /// Optional exposure settings to apply on recall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<ExposureSettings>,
@@ -119,6 +128,11 @@ pub struct Shot {
 }
 
 impl Shot {
+    /// Resolve whether motor-encoder roll trim should run for this shot given the camera default.
+    pub fn effective_roll_encoder_trim(&self, camera_default: bool) -> bool {
+        self.roll_encoder_trim.unwrap_or(camera_default)
+    }
+
     /// Returns `true` when this shot carries linked poses for additional cameras.
     pub fn is_linked(&self) -> bool {
         !self.linked_poses.is_empty()
@@ -215,6 +229,8 @@ struct RawShot {
     #[serde(default)]
     roll_joint_deg: Option<f64>,
     #[serde(default)]
+    roll_encoder_trim: Option<bool>,
+    #[serde(default)]
     exposure: Option<ExposureSettings>,
     #[serde(default)]
     white_balance: Option<WhiteBalanceSettings>,
@@ -289,6 +305,7 @@ impl ShotStore {
                         zoom: raw.zoom,
                         roll_bias: raw.roll_bias,
                         roll_joint_deg: raw.roll_joint_deg,
+                        roll_encoder_trim: raw.roll_encoder_trim,
                         exposure: raw.exposure,
                         white_balance: raw.white_balance,
                         focus: raw.focus,
@@ -509,6 +526,7 @@ mod tests {
             zoom: 2.0,
             roll_bias: 0.0,
             roll_joint_deg: None,
+            roll_encoder_trim: None,
             exposure: None,
             white_balance: None,
             focus: None,
@@ -532,6 +550,7 @@ mod tests {
             zoom: 1.5,
             roll_bias: -1.0,
             roll_joint_deg: Some(2.5),
+            roll_encoder_trim: Some(false),
             exposure: None,
             white_balance: None,
             focus: None,
@@ -542,10 +561,26 @@ mod tests {
         assert!(saved.applies_to_camera(cam_b));
         assert!(!saved.applies_to_camera(Uuid::new_v4()));
         assert_eq!(saved.pose_for_camera(cam_b).unwrap().pan_deg, 15.0);
+        assert_eq!(
+            saved.pose_for_camera(cam_b).unwrap().roll_encoder_trim,
+            Some(false)
+        );
+        assert!(
+            !saved
+                .pose_for_camera(cam_b)
+                .unwrap()
+                .effective_roll_encoder_trim(true)
+        );
+        assert!(saved.effective_roll_encoder_trim(true));
+        assert!(!saved.effective_roll_encoder_trim(false));
 
         let reloaded = ShotStore::open(&path).unwrap();
         assert_eq!(reloaded.shots()[0].linked_poses.len(), 1);
         assert_eq!(reloaded.shots()[0].camera_id, Some(cam_a));
+        assert_eq!(
+            reloaded.shots()[0].linked_poses[0].roll_encoder_trim,
+            Some(false)
+        );
 
         // Duplicate camera_id matching primary must be rejected.
         let mut bad = saved.clone();
@@ -556,6 +591,7 @@ mod tests {
             zoom: 1.0,
             roll_bias: 0.0,
             roll_joint_deg: None,
+            roll_encoder_trim: None,
             exposure: None,
             white_balance: None,
             focus: None,
@@ -602,6 +638,7 @@ mod tests {
                 zoom: 2.1,
                 roll_bias: 0.5,
                 roll_joint_deg: Some(-1.1),
+                roll_encoder_trim: Some(true),
                 exposure: None,
                 white_balance: None,
                 focus: None,

@@ -166,6 +166,12 @@ pub enum BackendRequest {
     },
     /// Remove a linked camera pose from an existing shot.
     UnlinkCameraFromShot { shot_id: Uuid, camera_id: Uuid },
+    /// Set or clear the per-shot motor-encoder roll trim override (`None` = inherit camera default).
+    SetShotRollEncoderTrim {
+        shot_id: Uuid,
+        camera_id: Uuid,
+        roll_encoder_trim: Option<bool>,
+    },
     /// Refresh full camera status & image settings immediately.
     RefreshNow,
     /// Update motion/config flags for the active camera and persist to `config.toml`.
@@ -496,6 +502,20 @@ impl BackendHandle {
         let _ = self
             .tx
             .send(BackendRequest::UnlinkCameraFromShot { shot_id, camera_id });
+    }
+
+    /// Set or clear the per-shot motor-encoder roll trim override (`None` = Auto, `Some(false)` = Exact roll, `Some(true)` = Trim).
+    pub fn set_shot_roll_encoder_trim(
+        &self,
+        shot_id: Uuid,
+        camera_id: Uuid,
+        roll_encoder_trim: Option<bool>,
+    ) {
+        let _ = self.tx.send(BackendRequest::SetShotRollEncoderTrim {
+            shot_id,
+            camera_id,
+            roll_encoder_trim,
+        });
     }
 
     /// Persist preferred desktop theme (`dark` or `light`).
@@ -2068,39 +2088,49 @@ impl BackendEngine {
                     .await
                     .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
 
-                let updated_shot =
-                    if existing.camera_id.is_none() || existing.camera_id == Some(active_id) {
-                        captured.id = existing.id;
-                        captured.camera_id = existing.camera_id.or(Some(active_id));
-                        captured.linked_poses = existing.linked_poses;
-                        captured
-                    } else {
-                        let mut next = existing;
-                        let pose = LinkedCameraPose {
-                            camera_id: active_id,
-                            pan_deg: captured.pan_deg,
-                            tilt_deg: captured.tilt_deg,
-                            zoom: captured.zoom,
-                            roll_bias: captured.roll_bias,
-                            roll_joint_deg: captured.roll_joint_deg,
-                            exposure: captured.exposure,
-                            white_balance: captured.white_balance,
-                            focus: captured.focus,
-                        };
-                        if let Some(slot) = next
-                            .linked_poses
-                            .iter_mut()
-                            .find(|p| p.camera_id == active_id)
-                        {
-                            *slot = pose;
-                        } else {
-                            next.linked_poses.push(pose);
-                        }
-                        next
-                    };
-
                 let (saved, all_shots) = {
                     let mut store = self.store.lock().await;
+                    let latest = store.get_by_id(id).cloned().ok_or_else(|| {
+                        CommandError::new(ErrorCode::ShotNotFound, format!("shot not found: {id}"))
+                    })?;
+                    let updated_shot =
+                        if latest.camera_id.is_none() || latest.camera_id == Some(active_id) {
+                            captured.id = latest.id;
+                            captured.name = latest.name;
+                            captured.camera_id = latest.camera_id.or(Some(active_id));
+                            captured.roll_encoder_trim = latest.roll_encoder_trim;
+                            captured.linked_poses = latest.linked_poses;
+                            captured
+                        } else {
+                            let mut next = latest;
+                            let existing_trim = next
+                                .linked_poses
+                                .iter()
+                                .find(|p| p.camera_id == active_id)
+                                .and_then(|p| p.roll_encoder_trim);
+                            let pose = LinkedCameraPose {
+                                camera_id: active_id,
+                                pan_deg: captured.pan_deg,
+                                tilt_deg: captured.tilt_deg,
+                                zoom: captured.zoom,
+                                roll_bias: captured.roll_bias,
+                                roll_joint_deg: captured.roll_joint_deg,
+                                roll_encoder_trim: existing_trim,
+                                exposure: captured.exposure,
+                                white_balance: captured.white_balance,
+                                focus: captured.focus,
+                            };
+                            if let Some(slot) = next
+                                .linked_poses
+                                .iter_mut()
+                                .find(|p| p.camera_id == active_id)
+                            {
+                                *slot = pose;
+                            } else {
+                                next.linked_poses.push(pose);
+                            }
+                            next
+                        };
                     let saved = store
                         .upsert(updated_shot)
                         .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
@@ -2550,6 +2580,7 @@ impl BackendEngine {
                             zoom: other_shot.zoom,
                             roll_bias: other_shot.roll_bias,
                             roll_joint_deg: other_shot.roll_joint_deg,
+                            roll_encoder_trim: None,
                             exposure: other_shot.exposure,
                             white_balance: other_shot.white_balance,
                             focus: other_shot.focus,
@@ -2569,6 +2600,23 @@ impl BackendEngine {
         let linked_total = captured.linked_poses.len() + 1;
         let (saved, all_shots) = {
             let mut store = self.store.lock().await;
+            // Preserve per-shot and per-linked-pose roll_encoder_trim overrides when saving over
+            // an existing shot with the same name and camera ownership.
+            if let Some(prev) = store.shots().iter().find(|s| {
+                s.name.eq_ignore_ascii_case(&captured.name)
+                    && (s.camera_id == captured.camera_id || s.camera_id.is_none())
+            }) {
+                captured.roll_encoder_trim = prev.roll_encoder_trim;
+                for pose in &mut captured.linked_poses {
+                    if let Some(prev_pose) = prev
+                        .linked_poses
+                        .iter()
+                        .find(|p| p.camera_id == pose.camera_id)
+                    {
+                        pose.roll_encoder_trim = prev_pose.roll_encoder_trim;
+                    }
+                }
+            }
             let saved = store
                 .upsert(captured)
                 .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
@@ -2598,7 +2646,7 @@ impl BackendEngine {
         shot_id: Uuid,
         include_image_settings: bool,
     ) -> std::result::Result<String, CommandError> {
-        let mut existing = {
+        let existing = {
             let store = self.store.lock().await;
             store.get_by_id(shot_id).cloned().ok_or_else(|| {
                 CommandError::new(
@@ -2615,58 +2663,72 @@ impl BackendEngine {
             .await
             .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
 
-        // If linking another camera to a legacy unassigned shot (`camera_id: None`), preserve the
-        // original pose under the first configured camera rather than overwriting it.
-        if existing.camera_id.is_none() {
-            let first_cam = self
-                .config
-                .lock()
-                .await
-                .cameras
-                .first()
-                .map(|c| c.id)
-                .unwrap_or(active_id);
-            existing.camera_id = Some(first_cam);
-        }
-
-        if existing.camera_id == Some(active_id) {
-            existing.pan_deg = captured.pan_deg;
-            existing.tilt_deg = captured.tilt_deg;
-            existing.zoom = captured.zoom;
-            existing.roll_bias = captured.roll_bias;
-            existing.roll_joint_deg = captured.roll_joint_deg;
-            if include_image_settings {
-                existing.exposure = captured.exposure;
-                existing.white_balance = captured.white_balance;
-                existing.focus = captured.focus;
-            }
-        } else {
-            let pose = LinkedCameraPose {
-                camera_id: active_id,
-                pan_deg: captured.pan_deg,
-                tilt_deg: captured.tilt_deg,
-                zoom: captured.zoom,
-                roll_bias: captured.roll_bias,
-                roll_joint_deg: captured.roll_joint_deg,
-                exposure: captured.exposure,
-                white_balance: captured.white_balance,
-                focus: captured.focus,
-            };
-            if let Some(slot) = existing
-                .linked_poses
-                .iter_mut()
-                .find(|p| p.camera_id == active_id)
-            {
-                *slot = pose;
-            } else {
-                existing.linked_poses.push(pose);
-            }
-        }
+        let first_cam = self
+            .config
+            .lock()
+            .await
+            .cameras
+            .first()
+            .map(|c| c.id)
+            .unwrap_or(active_id);
 
         let (saved, all_shots) = {
             let mut store = self.store.lock().await;
+            let mut latest = store.get_by_id(shot_id).cloned().ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::ShotNotFound,
+                    format!("shot not found: {shot_id}"),
+                )
+            })?;
+
+            // If linking another camera to a legacy unassigned shot (`camera_id: None`), preserve the
+            // original pose under the first configured camera rather than overwriting it.
+            if latest.camera_id.is_none() {
+                latest.camera_id = Some(first_cam);
+            }
+
+            if latest.camera_id == Some(active_id) {
+                latest.pan_deg = captured.pan_deg;
+                latest.tilt_deg = captured.tilt_deg;
+                latest.zoom = captured.zoom;
+                latest.roll_bias = captured.roll_bias;
+                latest.roll_joint_deg = captured.roll_joint_deg;
+                if include_image_settings {
+                    latest.exposure = captured.exposure;
+                    latest.white_balance = captured.white_balance;
+                    latest.focus = captured.focus;
+                }
+            } else {
+                let existing_trim = latest
+                    .linked_poses
+                    .iter()
+                    .find(|p| p.camera_id == active_id)
+                    .and_then(|p| p.roll_encoder_trim);
+                let pose = LinkedCameraPose {
+                    camera_id: active_id,
+                    pan_deg: captured.pan_deg,
+                    tilt_deg: captured.tilt_deg,
+                    zoom: captured.zoom,
+                    roll_bias: captured.roll_bias,
+                    roll_joint_deg: captured.roll_joint_deg,
+                    roll_encoder_trim: existing_trim,
+                    exposure: captured.exposure,
+                    white_balance: captured.white_balance,
+                    focus: captured.focus,
+                };
+                if let Some(slot) = latest
+                    .linked_poses
+                    .iter_mut()
+                    .find(|p| p.camera_id == active_id)
+                {
+                    *slot = pose;
+                } else {
+                    latest.linked_poses.push(pose);
+                }
+            }
+
             let saved = store
-                .upsert(existing)
+                .upsert(latest)
                 .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
             let all: Vec<Shot> = store.shots().iter().map(shot_to_wire).collect();
             (saved, all)
@@ -2678,6 +2740,53 @@ impl BackendEngine {
             saved.name,
             saved.linked_poses.len() + 1
         ))
+    }
+
+    async fn set_shot_roll_encoder_trim(
+        &self,
+        shot_id: Uuid,
+        camera_id: Uuid,
+        roll_encoder_trim: Option<bool>,
+    ) -> std::result::Result<String, CommandError> {
+        let (saved, all_shots) = {
+            let mut store = self.store.lock().await;
+            let mut latest = store.get_by_id(shot_id).cloned().ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::ShotNotFound,
+                    format!("shot not found: {shot_id}"),
+                )
+            })?;
+
+            if latest.camera_id.is_none() || latest.camera_id == Some(camera_id) {
+                latest.roll_encoder_trim = roll_encoder_trim;
+            } else if let Some(pose) = latest
+                .linked_poses
+                .iter_mut()
+                .find(|p| p.camera_id == camera_id)
+            {
+                pose.roll_encoder_trim = roll_encoder_trim;
+            } else {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidParameter,
+                    format!("shot {:?} does not target the active camera", latest.name),
+                ));
+            }
+
+            let saved = store
+                .upsert(latest)
+                .map_err(|e| CommandError::new(core_error_to_code(&e), e.to_string()))?;
+            let all: Vec<Shot> = store.shots().iter().map(shot_to_wire).collect();
+            (saved, all)
+        };
+        let boot_id = self.config.lock().await.boot_shot_id;
+        self.publish_shots(all_shots, boot_id);
+
+        let mode_label = match roll_encoder_trim {
+            None => "Auto (camera default)",
+            Some(false) => "Exact roll (no encoder trim)",
+            Some(true) => "Encoder trim (lock motor angle)",
+        };
+        Ok(format!("Shot {:?} roll mode: {mode_label}", saved.name))
     }
 
     async fn unlink_camera_from_shot(
@@ -3066,6 +3175,22 @@ async fn run_backend_loop(
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
                             match eng.unlink_camera_from_shot(shot_id, camera_id).await {
+                                Ok(msg) => eng.set_banner(false, msg),
+                                Err(err) => eng.set_banner(true, err.message),
+                            }
+                        });
+                    }
+                    BackendRequest::SetShotRollEncoderTrim {
+                        shot_id,
+                        camera_id,
+                        roll_encoder_trim,
+                    } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            match eng
+                                .set_shot_roll_encoder_trim(shot_id, camera_id, roll_encoder_trim)
+                                .await
+                            {
                                 Ok(msg) => eng.set_banner(false, msg),
                                 Err(err) => eng.set_banner(true, err.message),
                             }
@@ -3654,6 +3779,88 @@ mod tests {
         // Regaining focus restores input.
         handle.notify_window_focus(true);
         assert!(handle.gamepad_gate_state().0);
+
+        tokio::task::spawn_blocking(move || runtime.shutdown())
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&cfg_path);
+        let _ = std::fs::remove_file(&shots_path);
+    }
+
+    #[tokio::test]
+    async fn set_shot_roll_encoder_trim_targets_primary_and_linked_and_rejects_unrelated_camera() {
+        let base = std::env::temp_dir().join(format!("nadir-roll-trim-test-{}", Uuid::new_v4()));
+        let cfg_path = base.with_extension("toml");
+        let shots_path = base.with_extension("json");
+        let cam_a = Uuid::new_v4();
+        let cam_b = Uuid::new_v4();
+        let cam_c = Uuid::new_v4();
+
+        let mut store = ShotStore::open(&shots_path).unwrap();
+        let shot = store
+            .upsert(nadir_core::Shot {
+                id: Uuid::new_v4(),
+                name: "Seaboard".to_owned(),
+                camera_id: Some(cam_a),
+                pan_deg: -27.375,
+                tilt_deg: -43.05,
+                zoom: 2.6,
+                roll_bias: 10.0,
+                roll_joint_deg: Some(-81.68),
+                roll_encoder_trim: None,
+                exposure: None,
+                white_balance: None,
+                focus: None,
+                linked_poses: vec![LinkedCameraPose {
+                    camera_id: cam_b,
+                    pan_deg: 10.0,
+                    tilt_deg: -20.0,
+                    zoom: 1.5,
+                    roll_bias: -10.0,
+                    roll_joint_deg: Some(71.0),
+                    roll_encoder_trim: None,
+                    exposure: None,
+                    white_balance: None,
+                    focus: None,
+                }],
+            })
+            .unwrap();
+
+        let mut cfg = Config {
+            api_port: 0,
+            ..Config::default()
+        };
+        let mut prof_a = CameraProfile::new("Cam A", None);
+        prof_a.id = cam_a;
+        let mut prof_b = CameraProfile::new("Cam B", None);
+        prof_b.id = cam_b;
+        cfg.cameras = vec![prof_a, prof_b];
+        cfg.active_camera_id = Some(cam_a);
+
+        let runtime = BackendRuntime::start(cfg, cfg_path.clone(), store).unwrap();
+        let handle = runtime.handle();
+
+        // Set primary camera A to Exact (`Some(false)`).
+        handle.set_shot_roll_encoder_trim(shot.id, cam_a, Some(false));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = handle.snapshot();
+        assert_eq!(snap.shots[0].roll_encoder_trim, Some(false));
+        assert_eq!(snap.shots[0].linked_poses[0].roll_encoder_trim, None);
+
+        // Set linked camera B to Trim (`Some(true)`), leaving camera A untouched.
+        handle.set_shot_roll_encoder_trim(shot.id, cam_b, Some(true));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = handle.snapshot();
+        assert_eq!(snap.shots[0].roll_encoder_trim, Some(false));
+        assert_eq!(snap.shots[0].linked_poses[0].roll_encoder_trim, Some(true));
+
+        // Unrelated camera C must be rejected with an error banner without mutating A or B.
+        handle.set_shot_roll_encoder_trim(shot.id, cam_c, Some(true));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = handle.snapshot();
+        assert!(snap.banner.as_ref().is_some_and(|b| b.is_error));
+        assert_eq!(snap.shots[0].roll_encoder_trim, Some(false));
+        assert_eq!(snap.shots[0].linked_poses[0].roll_encoder_trim, Some(true));
 
         tokio::task::spawn_blocking(move || runtime.shutdown())
             .await

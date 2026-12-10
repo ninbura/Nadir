@@ -360,6 +360,10 @@ pub struct LinkedCameraPose {
     /// Optional physical roll motor encoder angle (`x_joint_angle`) captured with the pose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll_joint_deg: Option<f64>,
+    /// Optional per-pose override for motor-encoder roll trim (absent/null = inherit camera default,
+    /// `false` = hold exact `roll_bias`, `true` = always trim when `roll_joint_deg` is saved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_encoder_trim: Option<bool>,
     /// Optional exposure settings applied on recall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<ExposureSettings>,
@@ -441,6 +445,10 @@ pub struct Shot {
     /// Optional physical roll motor encoder angle (`x_joint_angle`) captured with the shot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roll_joint_deg: Option<f64>,
+    /// Optional per-shot override for motor-encoder roll trim (absent/null = inherit camera default,
+    /// `false` = hold exact `roll_bias`, `true` = always trim when `roll_joint_deg` is saved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll_encoder_trim: Option<bool>,
     /// Optional exposure settings applied on recall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<ExposureSettings>,
