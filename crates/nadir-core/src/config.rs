@@ -58,6 +58,11 @@ pub struct VirtualCameraConfig {
     /// Optional output resolution `(width, height)`. `None` passes through the capture resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_resolution: Option<(u32, u32)>,
+    /// When `true`, the macOS `CMIOExtension` clocks the latest frame out at a constant frame rate
+    /// (repeating the latest frame on brief source dips). When `false` (default), frames pass
+    /// through immediately for minimum latency.
+    #[serde(default)]
+    pub constant_fps: bool,
 }
 
 impl VirtualCameraConfig {
@@ -70,6 +75,7 @@ impl VirtualCameraConfig {
             name: "Nadir Camera 1".to_owned(),
             enabled: true,
             output_resolution: None,
+            constant_fps: false,
         }
     }
 
@@ -82,6 +88,7 @@ impl VirtualCameraConfig {
             name: name.into(),
             enabled: true,
             output_resolution: None,
+            constant_fps: false,
         }
     }
 }
@@ -455,6 +462,7 @@ mod tests {
                 VirtualCameraConfig::default_primary(),
                 VirtualCameraConfig {
                     output_resolution: Some((1920, 1080)),
+                    constant_fps: true,
                     ..VirtualCameraConfig::new("Nadir Discord")
                 },
             ],
@@ -518,5 +526,20 @@ mod tests {
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded, Config::default());
         assert!(loaded.camera_ip.is_none());
+    }
+
+    #[test]
+    fn legacy_virtual_camera_toml_without_constant_fps_defaults_false() {
+        let raw = r#"
+[[virtual_cameras]]
+id = "6e616469-722d-7663-616d-2d6465760001"
+source_stream_id = "6e616469-722d-7663-616d-2d7372630001"
+sink_stream_id = "6e616469-722d-7663-616d-2d736e6b0001"
+name = "Nadir Camera 1"
+enabled = true
+"#;
+        let parsed: Config = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.virtual_cameras.len(), 1);
+        assert!(!parsed.virtual_cameras[0].constant_fps);
     }
 }

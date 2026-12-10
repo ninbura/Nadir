@@ -210,6 +210,7 @@ codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 echo "==> Checking bundled system extension and entitlements"
 ls -la "${APP_PATH}/Contents/Library/SystemExtensions/"
 codesign -d --entitlements :- "$APP_PATH" 2>/dev/null | grep -E "system-extension|device.camera" || true
+codesign -d --entitlements :- "${APP_PATH}/Contents/Library/SystemExtensions/"*.systemextension 2>/dev/null | grep -E "app-sandbox|application-groups" || true
 
 if [[ "$DO_NOTARIZE" -eq 1 ]]; then
   if [[ -z "$NOTARY_PROFILE" ]]; then

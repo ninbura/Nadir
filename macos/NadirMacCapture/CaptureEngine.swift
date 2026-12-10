@@ -18,6 +18,10 @@ private final class SendableBox<T>: @unchecked Sendable {
     }
 }
 
+private struct UncheckedSendableBox<T>: @unchecked Sendable {
+    let value: T
+}
+
 private struct FrameTelemetrySnapshot {
     var observedWidth: Int = 0
     var observedHeight: Int = 0
@@ -33,10 +37,12 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     private let captureQueue = DispatchQueue(label: "com.ninbura.nadir.capture-control", qos: .userInitiated)
     private let videoQueue = DispatchQueue(label: "com.ninbura.nadir.video-frames", qos: .userInteractive)
+    private let previewQueue = DispatchQueue(label: "com.ninbura.nadir.preview-convert", qos: .userInitiated)
 
     // Owned exclusively by captureQueue.
     private var session: AVCaptureSession?
     private var device: AVCaptureDevice?
+    private var captureActivity: NSObjectProtocol?
     private var holdsDeviceLock = false
     private var lockState = "idle"
     private var warningMessage: String?
@@ -50,10 +56,12 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     // Owned exclusively by videoQueue.
     private var previewEnabled = true
     private var previewResolution: (Int, Int)? = (1280, 720)
-    private let previewScaler = HardwarePixelScaler()
     private var fpsWindowStart: CFAbsoluteTime = 0
     private var fpsFrames: Int = 0
     private var lastStatusEmit: CFAbsoluteTime = 0
+
+    // Owned exclusively by previewQueue.
+    private let previewScaler = HardwarePixelScaler()
 
     // Shared safely between captureQueue and videoQueue via telemetryLock.
     private let telemetryLock = NSLock()
@@ -377,6 +385,13 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             return
         }
 
+        if captureActivity == nil {
+            captureActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Nadir live UVC capture and virtual camera feed"
+            )
+        }
+
         if acquiredLock {
             if !lockConfig {
                 targetDevice.unlockForConfiguration()
@@ -411,6 +426,10 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         if holdsDeviceLock, let dev = device {
             dev.unlockForConfiguration()
         }
+        if let act = captureActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            captureActivity = nil
+        }
         holdsDeviceLock = false
         session = nil
         device = nil
@@ -421,6 +440,8 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         videoQueue.sync {
             fpsFrames = 0
         }
+        // Drain any in-flight preview conversion so a stopped session never emits a stale frame.
+        previewQueue.sync {}
         telemetryLock.lock()
         telemetry.measuredFps = 0
         telemetryLock.unlock()
@@ -705,46 +726,58 @@ final class CaptureEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             duration: frameDuration
         )
 
-        // 2. Optionally downscale & stream BGRA32 preview frame to GPUI (drops gracefully if UI lags).
+        // 2. Optionally downscale & stream BGRA32 preview frame to GPUI on a dedicated queue
+        //    so high-res preview conversion/copy never stalls videoQueue or CMIO virtual cameras.
         if previewEnabled && previewSocket.tryBeginFrame() {
-            let dstW: Int
-            let dstH: Int
-            if let (maxW, maxH) = previewResolution {
-                (dstW, dstH) = HardwarePixelScaler.fitSize(
-                    srcWidth: srcW,
-                    srcHeight: srcH,
-                    maxWidth: maxW,
-                    maxHeight: maxH,
-                    requireEven: false
-                )
-            } else {
-                dstW = srcW
-                dstH = srcH
-            }
+            let targetRes = previewResolution
+            let fpsForFrame = Float(currentMeasuredFps)
+            let pbBox = UncheckedSendableBox(value: pixelBuffer)
+            let sock = previewSocket
+            previewQueue.async { [weak self] in
+                guard let self else {
+                    sock.cancelFrame()
+                    return
+                }
+                let pbSrc = pbBox.value
+                let dstW: Int
+                let dstH: Int
+                if let (maxW, maxH) = targetRes {
+                    (dstW, dstH) = HardwarePixelScaler.fitSize(
+                        srcWidth: srcW,
+                        srcHeight: srcH,
+                        maxWidth: maxW,
+                        maxHeight: maxH,
+                        requireEven: false
+                    )
+                } else {
+                    dstW = srcW
+                    dstH = srcH
+                }
 
-            let bgraBuffer: CVPixelBuffer?
-            if dstW == srcW && dstH == srcH && srcPF == kCVPixelFormatType_32BGRA {
-                bgraBuffer = pixelBuffer
-            } else {
-                bgraBuffer = previewScaler.transfer(
-                    source: pixelBuffer,
-                    targetWidth: dstW,
-                    targetHeight: dstH,
-                    targetPixelFormat: kCVPixelFormatType_32BGRA
-                )
-            }
+                let bgraBuffer: CVPixelBuffer?
+                if dstW == srcW && dstH == srcH && srcPF == kCVPixelFormatType_32BGRA {
+                    bgraBuffer = pbSrc
+                } else {
+                    bgraBuffer = self.previewScaler.transfer(
+                        source: pbSrc,
+                        targetWidth: dstW,
+                        targetHeight: dstH,
+                        targetPixelFormat: kCVPixelFormatType_32BGRA
+                    )
+                }
 
-            if let pb = bgraBuffer, let packed = HardwarePixelScaler.copyPackedBGRA(from: pb) {
-                previewSocket.submitFrame(
-                    bgraBytes: packed,
-                    width: UInt32(dstW),
-                    height: UInt32(dstH),
-                    srcWidth: UInt32(srcW),
-                    srcHeight: UInt32(srcH),
-                    measuredFps: Float(currentMeasuredFps)
-                )
-            } else {
-                previewSocket.cancelFrame()
+                if let pb = bgraBuffer, let packed = HardwarePixelScaler.copyPackedBGRA(from: pb) {
+                    self.previewSocket.submitFrame(
+                        bgraBytes: packed,
+                        width: UInt32(dstW),
+                        height: UInt32(dstH),
+                        srcWidth: UInt32(srcW),
+                        srcHeight: UInt32(srcH),
+                        measuredFps: fpsForFrame
+                    )
+                } else {
+                    self.previewSocket.cancelFrame()
+                }
             }
         }
 

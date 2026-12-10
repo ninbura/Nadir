@@ -13,7 +13,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::preview::{
     CaptureLockState, CaptureModeInfo, CaptureStartParams, ExtensionState, ExtensionStatus,
-    SharedPreviewState, pick_preferred_device,
+    PreviewCmd, SharedPreviewState, pick_preferred_device,
 };
 
 const FRAME_MAGIC: u32 = 0x4E44_5246; // "NDRF"
@@ -43,6 +43,7 @@ struct WireVirtualCameraTarget<'a> {
     enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_resolution: Option<[u32; 2]>,
+    constant_fps: bool,
 }
 
 #[derive(Serialize)]
@@ -52,6 +53,7 @@ struct WireRosterEntry<'a> {
     source_stream_id: String,
     sink_stream_id: String,
     name: &'a str,
+    constant_fps: bool,
 }
 
 #[derive(Serialize)]
@@ -198,9 +200,10 @@ pub struct MacCaptureHelper {
 
 impl MacCaptureHelper {
     /// Spawn `nadir-mac-capture` wired to `shared` preview state.
-    pub fn spawn(
+    pub(crate) fn spawn(
         helper_path: &Path,
         shared: Arc<Mutex<SharedPreviewState>>,
+        cmd_tx: mpsc::Sender<PreviewCmd>,
     ) -> Result<Self, String> {
         let (socket_dir, socket_path) = build_frame_socket_path()?;
         let _ = std::fs::remove_file(&socket_path);
@@ -238,7 +241,7 @@ impl MacCaptureHelper {
         let stop_events = Arc::clone(&stop_flag);
         let stdout_thread = std::thread::Builder::new()
             .name("nadir-mac-events".to_owned())
-            .spawn(move || read_event_loop(stdout, shared_events, stop_events))
+            .spawn(move || read_event_loop(stdout, shared_events, stop_events, cmd_tx))
             .ok();
 
         let shared_frames = Arc::clone(&shared);
@@ -304,6 +307,7 @@ impl MacCaptureHelper {
                 name: &vc.name,
                 enabled: vc.enabled,
                 output_resolution: vc.output_resolution.map(|(w, h)| [w, h]),
+                constant_fps: vc.constant_fps,
             })
             .collect();
 
@@ -336,6 +340,7 @@ impl MacCaptureHelper {
                 name: &vc.name,
                 enabled: vc.enabled,
                 output_resolution: vc.output_resolution.map(|(w, h)| [w, h]),
+                constant_fps: vc.constant_fps,
             })
             .collect();
 
@@ -365,6 +370,7 @@ impl MacCaptureHelper {
                 source_stream_id: vc.source_stream_id.to_string().to_uppercase(),
                 sink_stream_id: vc.sink_stream_id.to_string().to_uppercase(),
                 name: &vc.name,
+                constant_fps: vc.constant_fps,
             })
             .collect();
 
@@ -486,6 +492,7 @@ fn read_event_loop(
     stdout: std::process::ChildStdout,
     shared: Arc<Mutex<SharedPreviewState>>,
     stop_flag: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<PreviewCmd>,
 ) {
     let reader = BufReader::new(stdout);
     for line in reader.lines().map_while(Result::ok) {
@@ -497,7 +504,10 @@ fn read_event_loop(
             tracing::debug!("unrecognized mac capture event: {trimmed}");
             continue;
         };
-        apply_wire_event(event, &shared);
+        let needs_respawn = apply_wire_event(event, &shared);
+        if needs_respawn {
+            let _ = cmd_tx.send(PreviewCmd::RespawnForExtension);
+        }
     }
 
     // If the helper exited unexpectedly while Nadir is still running, clear stale active state.
@@ -518,10 +528,14 @@ fn read_event_loop(
     }
 }
 
-fn apply_wire_event(event: WireEvent, shared: &Arc<Mutex<SharedPreviewState>>) {
+/// Apply an incoming helper event to shared state.
+/// Returns `true` when the helper reports that the CMIOExtension just activated while this
+/// long-lived helper process still sees `0` CMIO devices and should be respawned.
+fn apply_wire_event(event: WireEvent, shared: &Arc<Mutex<SharedPreviewState>>) -> bool {
     let Ok(mut state) = shared.lock() else {
-        return;
+        return false;
     };
+    let mut needs_respawn = false;
     match event {
         WireEvent::Devices { devices } => {
             let physical_names: Vec<String> = devices
@@ -593,6 +607,9 @@ fn apply_wire_event(event: WireEvent, shared: &Arc<Mutex<SharedPreviewState>>) {
                 }
             } else {
                 state.snapshot.fps = 0.0;
+                state.snapshot.latest_frame = None;
+                state.snapshot.source_resolution = None;
+                state.snapshot.render_resolution = None;
             }
             state.snapshot.lock_state = match lock_state.as_str() {
                 "cooperative" => CaptureLockState::Cooperative,
@@ -619,6 +636,9 @@ fn apply_wire_event(event: WireEvent, shared: &Arc<Mutex<SharedPreviewState>>) {
                 "error" => ExtensionState::Error,
                 _ => ExtensionState::Unknown,
             };
+            if parsed == ExtensionState::Active && registered_device_count == 0 {
+                needs_respawn = true;
+            }
             state.snapshot.extension_status = ExtensionStatus {
                 state: parsed,
                 message,
@@ -627,6 +647,7 @@ fn apply_wire_event(event: WireEvent, shared: &Arc<Mutex<SharedPreviewState>>) {
             state.snapshot.meta_seq = state.snapshot.meta_seq.wrapping_add(1);
         }
     }
+    needs_respawn
 }
 
 /// Read exactly `buf.len()` bytes while tolerating periodic read timeouts when `stop_flag` is false.
@@ -700,7 +721,9 @@ fn read_frame_socket_loop(
                         continue;
                     };
                     let render_image = Arc::new(RenderImage::new(vec![Frame::new(rgba)]));
-                    if let Ok(mut state) = shared.lock() {
+                    if let Ok(mut state) = shared.lock()
+                        && state.snapshot.running
+                    {
                         state.snapshot.latest_frame = Some(render_image);
                         state.snapshot.source_resolution = Some((src_w, src_h));
                         state.snapshot.render_resolution = Some((width, height));
@@ -777,10 +800,14 @@ mod tests {
 
         let ext_json = r#"{"event":"extension_status","state":"active","message":"Active","registeredDeviceCount":2}"#;
         let ext_ev: WireEvent = serde_json::from_str(ext_json).unwrap();
-        apply_wire_event(ext_ev, &shared);
+        assert!(!apply_wire_event(ext_ev, &shared));
 
         let snap = shared.lock().unwrap().snapshot.clone();
         assert_eq!(snap.extension_status.state, ExtensionState::Active);
         assert_eq!(snap.extension_status.registered_device_count, 2);
+
+        let respawn_json = r#"{"event":"extension_status","state":"active","message":"Reconnecting","registeredDeviceCount":0}"#;
+        let respawn_ev: WireEvent = serde_json::from_str(respawn_json).unwrap();
+        assert!(apply_wire_event(respawn_ev, &shared));
     }
 }

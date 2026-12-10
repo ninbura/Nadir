@@ -18,6 +18,7 @@ use crate::preview::{
     build_capture_resolution_choices, build_resolution_choices, format_resolution_label,
     short_resolution_label,
 };
+use nadir_protocol::PowerState;
 
 /// Height of Nadir's unified custom title bar (matching main window & pop-out window).
 pub const UNIFIED_TITLE_BAR_HEIGHT_PX: f32 = 40.0;
@@ -68,6 +69,7 @@ pub struct PreviewWindowView {
     popped_flag: Arc<AtomicBool>,
     dock_requested: Arc<AtomicBool>,
     snapshot: PreviewSnapshot,
+    power_state: PowerState,
     rendered_frame: Option<Arc<RenderImage>>,
     last_frame_seq: u64,
     last_meta_seq: u64,
@@ -84,6 +86,7 @@ impl PreviewWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         let snapshot = preview.snapshot();
+        let power_state = backend.power_state();
         let rendered_frame = snapshot.latest_frame.clone();
         let last_frame_seq = snapshot.frame_seq;
         let last_meta_seq = snapshot.meta_seq;
@@ -110,6 +113,7 @@ impl PreviewWindowView {
             popped_flag,
             dock_requested,
             snapshot,
+            power_state,
             rendered_frame,
             last_frame_seq,
             last_meta_seq,
@@ -119,6 +123,7 @@ impl PreviewWindowView {
 
     fn sync_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.preview.snapshot();
+        let next_power = self.backend.power_state();
         let changed = next.frame_seq != self.last_frame_seq
             || next.meta_seq != self.last_meta_seq
             || next.running != self.snapshot.running
@@ -127,7 +132,8 @@ impl PreviewWindowView {
             || next.capture_resolution != self.snapshot.capture_resolution
             || next.target_fps != self.snapshot.target_fps
             || next.lock_state != self.snapshot.lock_state
-            || next.error != self.snapshot.error;
+            || next.error != self.snapshot.error
+            || next_power != self.power_state;
         if changed {
             if let Some(old) = self.rendered_frame.take() {
                 let same = next
@@ -142,6 +148,7 @@ impl PreviewWindowView {
             self.last_frame_seq = next.frame_seq;
             self.last_meta_seq = next.meta_seq;
             self.snapshot = next;
+            self.power_state = next_power;
             cx.notify();
         }
     }
@@ -500,6 +507,8 @@ impl Render for PreviewWindowView {
                         "Waiting for frames ({})…",
                         format_resolution_label(snap.capture_resolution)
                     )
+                } else if self.power_state == PowerState::Hibernating {
+                    "Camera is sleeping — wake the camera to stream.".to_owned()
                 } else {
                     "Preview stopped — click Start to open the UVC video stream.".to_owned()
                 }

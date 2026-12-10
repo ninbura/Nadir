@@ -28,13 +28,49 @@ struct VirtualCameraDescriptor: Codable, Equatable {
     let sourceStreamId: UUID
     let sinkStreamId: UUID
     var name: String
+    var constantFps: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case sourceStreamId
+        case sinkStreamId
+        case name
+        case constantFps
+    }
+
+    init(id: UUID, sourceStreamId: UUID, sinkStreamId: UUID, name: String, constantFps: Bool = false) {
+        self.id = id
+        self.sourceStreamId = sourceStreamId
+        self.sinkStreamId = sinkStreamId
+        self.name = name
+        self.constantFps = constantFps
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        sourceStreamId = try container.decode(UUID.self, forKey: .sourceStreamId)
+        sinkStreamId = try container.decode(UUID.self, forKey: .sinkStreamId)
+        name = try container.decode(String.self, forKey: .name)
+        constantFps = try container.decodeIfPresent(Bool.self, forKey: .constantFps) ?? false
+    }
+
+    /// True when the immutable CMIO device identity (name or stream UUIDs) differs and the
+    /// `CMIOExtensionDevice` must be recreated rather than updated in-place.
+    func requiresDeviceRecreation(comparedTo other: VirtualCameraDescriptor) -> Bool {
+        id != other.id
+            || sourceStreamId != other.sourceStreamId
+            || sinkStreamId != other.sinkStreamId
+            || name != other.name
+    }
 
     static var defaultPrimary: VirtualCameraDescriptor {
         VirtualCameraDescriptor(
             id: NadirCameraConstants.primaryDeviceUUID,
             sourceStreamId: NadirCameraConstants.primarySourceStreamUUID,
             sinkStreamId: NadirCameraConstants.primarySinkStreamUUID,
-            name: "Nadir Camera 1"
+            name: "Nadir Camera 1",
+            constantFps: false
         )
     }
 }
@@ -56,7 +92,8 @@ enum NadirCameraRosterStore {
                     id: item.id,
                     sourceStreamId: item.sourceStreamId,
                     sinkStreamId: item.sinkStreamId,
-                    name: safeName
+                    name: safeName,
+                    constantFps: item.constantFps
                 )
             )
             if result.count >= NadirCameraConstants.maxVirtualCameras {
