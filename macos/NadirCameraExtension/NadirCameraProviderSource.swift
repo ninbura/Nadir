@@ -91,7 +91,7 @@ final class NadirCameraProviderSource: NSObject, CMIOExtensionProviderSource, @u
                 }
                 continue
             }
-            if source.descriptor != desired {
+            if source.descriptor.requiresDeviceRecreation(comparedTo: desired) {
                 do {
                     try provider.removeDevice(source.device)
                     source.teardown()
@@ -103,6 +103,8 @@ final class NadirCameraProviderSource: NSObject, CMIOExtensionProviderSource, @u
                         id.uuidString, error.localizedDescription
                     )
                 }
+            } else if source.descriptor.constantFps != desired.constantFps {
+                source.setConstantFps(desired.constantFps)
             }
         }
 

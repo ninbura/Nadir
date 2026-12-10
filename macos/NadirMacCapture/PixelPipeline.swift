@@ -23,6 +23,11 @@ final class HardwarePixelScaler {
                 key: kVTPixelTransferPropertyKey_ScalingMode,
                 value: kVTScalingMode_Letterbox
             )
+            VTSessionSetProperty(
+                s,
+                key: kVTPixelTransferPropertyKey_RealTime,
+                value: kCFBooleanTrue
+            )
             transferSession = s
         }
     }

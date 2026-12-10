@@ -44,6 +44,8 @@ final class CMIOSinkManager: @unchecked Sendable {
     private let lock = NSLock()
     private var activeSinks: [String: ActiveSinkTarget] = [:]
     private var desiredTargets: [VirtualCameraTarget] = []
+    private var desiredRoster: [RosterEntry]?
+    private var rosterSynced: Bool = false
     private var lastRescanTime: CFAbsoluteTime = 0
     private var lastKnownDeviceCount: Int = 0
 
@@ -70,22 +72,39 @@ final class CMIOSinkManager: @unchecked Sendable {
     }
 
     func countRegisteredNadirDevices() -> Int {
-        let count = discoverNadirDevices().count
+        let devices = discoverNadirDevices()
+        var pendingRoster: [RosterEntry]?
         lock.lock()
-        lastKnownDeviceCount = count
+        lastKnownDeviceCount = devices.count
+        if !devices.isEmpty && !rosterSynced {
+            pendingRoster = desiredRoster
+        }
         lock.unlock()
-        return count
+        if let roster = pendingRoster {
+            _ = pushRosterToDevices(roster, devices: devices)
+        }
+        return devices.count
     }
 
     /// Push the user's dynamic virtual camera roster JSON to `NadirCameraExtension`
     /// via the custom CoreMediaIO 4CC property `'ndrc'`.
     @discardableResult
     func syncRoster(_ roster: [RosterEntry]) -> Bool {
+        lock.lock()
+        desiredRoster = roster
+        rosterSynced = false
+        lock.unlock()
+
+        let devices = discoverNadirDevices()
+        return pushRosterToDevices(roster, devices: devices)
+    }
+
+    @discardableResult
+    private func pushRosterToDevices(_ roster: [RosterEntry], devices: [String: CMIODeviceID]) -> Bool {
         guard let data = try? JSONEncoder().encode(roster),
             let json = String(data: data, encoding: .utf8)
         else { return false }
 
-        let devices = discoverNadirDevices()
         guard let controlDeviceID = devices[kNadirPrimaryDeviceUUID] ?? devices.values.first else {
             return false
         }
@@ -110,6 +129,7 @@ final class CMIOSinkManager: @unchecked Sendable {
             // Roster changes (including renames) recreate CMIOExtensionDevices with fresh CMIODeviceIDs.
             // Schedule a clean reconnect on the next frame tick after CoreMediaIO finishes updating.
             lock.lock()
+            rosterSynced = true
             lastRescanTime = 0
             lock.unlock()
         }
@@ -259,8 +279,10 @@ final class CMIOSinkManager: @unchecked Sendable {
             {
                 stopAndDrainSink(sink)
                 activeSinks.removeValue(forKey: id)
-            } else if sink.config.outputResolution != target.outputResolution {
-                // Output downscale changes in-place without recreating the sink.
+            } else if sink.config.outputResolution != target.outputResolution
+                || sink.config.constantFps != target.constantFps
+            {
+                // Output downscale and CFR pacing update in-place without recreating the sink.
                 sink.config = target
             }
         }
@@ -517,6 +539,7 @@ final class ExtensionController: @unchecked Sendable {
 
             let handle = pipe.fileHandleForReading
             var buffer = Data()
+            var sawActivated = false
             while true {
                 let chunk = handle.availableData
                 if chunk.isEmpty { break }
@@ -525,7 +548,11 @@ final class ExtensionController: @unchecked Sendable {
                     let lineData = buffer[..<nl]
                     buffer.removeSubrange(...nl)
                     if let decoded = try? JSONDecoder().decode(LauncherForwardedEvent.self, from: lineData) {
-                        let count = max(decoded.registeredDeviceCount, self.sinkManager.countRegisteredNadirDevices())
+                        if decoded.state == "active" {
+                            sawActivated = true
+                        }
+                        let liveCount = self.sinkManager.countRegisteredNadirDevices()
+                        let count = decoded.state == "active" ? liveCount : max(decoded.registeredDeviceCount, liveCount)
                         self.writer.send(
                             ExtensionStatusEvent(
                                 state: decoded.state,
@@ -541,7 +568,22 @@ final class ExtensionController: @unchecked Sendable {
             if self.activeProcess === proc { self.activeProcess = nil }
             self.procLock.unlock()
             if proc.terminationStatus == 0 {
-                self.emitCurrentStatus()
+                let liveCount = self.sinkManager.countRegisteredNadirDevices()
+                if sawActivated && liveCount == 0 {
+                    // CoreMediaIO in an already-running helper may not discover a newly activated
+                    // CMIOExtension until the helper process respawns; signal `nadir-app` via
+                    // state == "active" with registeredDeviceCount == 0 instead of overwriting
+                    // with "not_installed".
+                    self.writer.send(
+                        ExtensionStatusEvent(
+                            state: "active",
+                            message: "Virtual camera extension activated — reconnecting helper…",
+                            registeredDeviceCount: 0
+                        )
+                    )
+                } else {
+                    self.emitCurrentStatus()
+                }
             }
         }
     }

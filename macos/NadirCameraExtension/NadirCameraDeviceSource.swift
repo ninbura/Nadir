@@ -8,7 +8,12 @@ import IOKit.audio
 import os.log
 
 final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unchecked Sendable {
-    let descriptor: VirtualCameraDescriptor
+    private var _descriptor: VirtualCameraDescriptor
+    var descriptor: VirtualCameraDescriptor {
+        streamLock.lock()
+        defer { streamLock.unlock() }
+        return _descriptor
+    }
     private weak var providerSource: NadirCameraProviderSource?
     private(set) var device: CMIOExtensionDevice!
 
@@ -22,17 +27,31 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
     private var sourceClientCount: Int = 0
     private var sinkClient: CMIOExtensionClient?
     private var sinkActive: Bool = false
+    private var sinkGeneration: UInt64 = 0
     private var inFlightConsume: Bool = false
+    private var immediateDrainCount: Int = 0
     private var tornDown: Bool = false
+    private var constantFpsEnabled: Bool
+    private var pendingTimeDiscontinuity: Bool = false
 
     private var placeholderTimer: DispatchSourceTimer?
     private var sinkPollTimer: DispatchSourceTimer?
+    private var cfrPacingTimer: DispatchSourceTimer?
+    private var streamActivity: NSObjectProtocol?
 
     private var placeholderFormatDesc: CMFormatDescription?
     private var cachedStandbyBuffer: CVPixelBuffer?
+    private var latestSinkPixelBuffer: CVPixelBuffer?
+    private var latestSinkFormatDesc: CMFormatDescription?
+    private var lastSinkFrameWallTime: CFAbsoluteTime = 0
+    private var lastEmittedPts: CMTime = .invalid
+
+    /// Stop repeating the last cached frame in Constant FPS mode if the source stalls for >1s.
+    private static let cfrStallTimeoutSeconds: CFAbsoluteTime = 1.0
 
     init(descriptor: VirtualCameraDescriptor, providerSource: NadirCameraProviderSource) {
-        self.descriptor = descriptor
+        self._descriptor = descriptor
+        self.constantFpsEnabled = descriptor.constantFps
         self.providerSource = providerSource
         self.outputFormat = NadirVideoFormat.load(for: descriptor.id)
         self.workQueue = DispatchQueue(
@@ -75,14 +94,55 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
         }
     }
 
+    func setConstantFps(_ enabled: Bool) {
+        streamLock.lock()
+        _descriptor.constantFps = enabled
+        streamLock.unlock()
+        workQueue.async { [weak self] in
+            guard let self, !self.tornDown else { return }
+            if self.constantFpsEnabled != enabled {
+                self.pendingTimeDiscontinuity = true
+            }
+            self.constantFpsEnabled = enabled
+            if !enabled {
+                self.stopCfrPacingTimerLocked()
+                self.latestSinkPixelBuffer = nil
+                self.latestSinkFormatDesc = nil
+                self.lastSinkFrameWallTime = 0
+            }
+        }
+    }
+
     func teardown() {
         workQueue.sync {
             tornDown = true
             sourceClientCount = 0
             sinkActive = false
+            sinkGeneration &+= 1
             sinkClient = nil
+            latestSinkPixelBuffer = nil
+            latestSinkFormatDesc = nil
+            lastSinkFrameWallTime = 0
+            lastEmittedPts = .invalid
             stopPlaceholderTimerLocked()
             stopSinkPollTimerLocked()
+            stopCfrPacingTimerLocked()
+            updateLatencyActivityLocked()
+        }
+    }
+
+    private func updateLatencyActivityLocked() {
+        // Hold latency-critical activity only while actively streaming live camera frames,
+        // and allow macOS idle system sleep so an open preview/standby card never blocks sleep.
+        let shouldHold = !tornDown && sinkActive
+        if shouldHold && streamActivity == nil {
+            streamActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Nadir virtual camera streaming"
+            )
+        } else if !shouldHold, let act = streamActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            streamActivity = nil
         }
     }
 
@@ -185,13 +245,20 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
         streamLock.unlock()
 
         stopPlaceholderTimerLocked()
+        stopCfrPacingTimerLocked()
+        latestSinkPixelBuffer = nil
+        latestSinkFormatDesc = nil
+        lastSinkFrameWallTime = 0
+        lastEmittedPts = .invalid
+        pendingTimeDiscontinuity = false
         sourceClientCount = 0
+        updateLatencyActivityLocked()
 
         if let pollTimer = sinkPollTimer {
             pollTimer.schedule(
                 deadline: .now(),
                 repeating: sinkPollInterval(for: format),
-                leeway: .microseconds(500)
+                leeway: .microseconds(250)
             )
         }
 
@@ -201,7 +268,7 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
 
     private func sinkPollInterval(for format: NadirVideoFormat) -> Double {
         let base = max(format.frameDuration.seconds, 1.0 / 240.0)
-        return max(1.0 / 240.0, min(base / 2.0, 1.0 / 30.0))
+        return max(1.0 / 240.0, min(base / 3.0, 1.0 / 60.0))
     }
 
     // MARK: - CMIOExtensionDeviceSource
@@ -240,23 +307,32 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
 
     // MARK: - Source Stream Lifecycle
 
-    func startStreaming() {
+    func startStreaming(from streamSource: NadirCameraSourceStream) {
         workQueue.async { [weak self] in
-            guard let self, !self.tornDown else { return }
+            guard let self, !self.tornDown, streamSource === self.activeSourceStream else { return }
             self.sourceClientCount += 1
-            if self.sourceClientCount == 1 && !self.sinkActive {
-                self.startPlaceholderTimerLocked()
+            self.updateLatencyActivityLocked()
+            if self.sourceClientCount == 1 {
+                if !self.sinkActive {
+                    self.startPlaceholderTimerLocked()
+                } else if self.constantFpsEnabled && self.latestSinkPixelBuffer != nil {
+                    self.armCfrGapFillTimerLocked()
+                }
             }
         }
     }
 
-    func stopStreaming() {
+    func stopStreaming(from streamSource: NadirCameraSourceStream) {
         workQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, streamSource === self.activeSourceStream else { return }
             self.sourceClientCount = max(0, self.sourceClientCount - 1)
             if self.sourceClientCount == 0 {
                 self.stopPlaceholderTimerLocked()
+                self.stopCfrPacingTimerLocked()
+                self.lastEmittedPts = .invalid
+                self.pendingTimeDiscontinuity = false
             }
+            self.updateLatencyActivityLocked()
         }
     }
 
@@ -398,9 +474,16 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
     func startStreamingSink(client: CMIOExtensionClient) {
         workQueue.async { [weak self] in
             guard let self, !self.tornDown else { return }
+            self.sinkGeneration &+= 1
             self.sinkClient = client
             self.sinkActive = true
+            self.immediateDrainCount = 0
+            self.latestSinkPixelBuffer = nil
+            self.latestSinkFormatDesc = nil
+            self.lastSinkFrameWallTime = 0
+            self.pendingTimeDiscontinuity = true
             self.stopPlaceholderTimerLocked()
+            self.updateLatencyActivityLocked()
             self.startSinkPollTimerLocked()
         }
     }
@@ -408,9 +491,17 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
     func stopStreamingSink() {
         workQueue.async { [weak self] in
             guard let self else { return }
+            self.sinkGeneration &+= 1
             self.sinkActive = false
             self.sinkClient = nil
+            self.latestSinkPixelBuffer = nil
+            self.latestSinkFormatDesc = nil
+            self.lastSinkFrameWallTime = 0
+            self.lastEmittedPts = .invalid
+            self.pendingTimeDiscontinuity = false
             self.stopSinkPollTimerLocked()
+            self.stopCfrPacingTimerLocked()
+            self.updateLatencyActivityLocked()
             if self.sourceClientCount > 0 && !self.tornDown {
                 self.startPlaceholderTimerLocked()
             }
@@ -423,9 +514,10 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
         timer.schedule(
             deadline: .now(),
             repeating: sinkPollInterval(for: activeOutputFormat),
-            leeway: .microseconds(500)
+            leeway: .microseconds(250)
         )
         timer.setEventHandler { [weak self] in
+            self?.immediateDrainCount = 0
             self?.pollSinkLocked()
         }
         sinkPollTimer = timer
@@ -437,16 +529,129 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
         sinkPollTimer = nil
     }
 
+    /// Arm (or reset) a phase-locked gap-fill timer in Constant FPS mode.
+    /// Real camera frames are forwarded immediately on arrival (zero beat-frequency stutter when
+    /// running at nominal FPS); if no new frame arrives within `1.35 * frameDuration`, this timer
+    /// repeats the latest frame at exact `frameDuration` spacing until the source recovers or stalls.
+    private func armCfrGapFillTimerLocked() {
+        let dur = max(activeOutputFormat.frameDuration.seconds, 1.0 / 240.0)
+        let firstDelay = dur * 1.35
+        if let existing = cfrPacingTimer {
+            existing.schedule(
+                deadline: .now() + firstDelay,
+                repeating: dur,
+                leeway: .microseconds(150)
+            )
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: workQueue)
+        timer.schedule(
+            deadline: .now() + firstDelay,
+            repeating: dur,
+            leeway: .microseconds(150)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.emitGapFillFrameLocked()
+        }
+        cfrPacingTimer = timer
+        timer.resume()
+    }
+
+    private func stopCfrPacingTimerLocked() {
+        cfrPacingTimer?.cancel()
+        cfrPacingTimer = nil
+    }
+
+    /// Guarantee emitted presentation timestamps advance strictly monotonically across both
+    /// Pass-through and Constant FPS modes (preventing backward PTS on mode switches or dips).
+    private func nextMonotonicPtsLocked(desired: CMTime) -> (CMTime, CMIOExtensionStream.DiscontinuityFlags) {
+        var flags: CMIOExtensionStream.DiscontinuityFlags = []
+        if pendingTimeDiscontinuity {
+            flags.insert(.time)
+            pendingTimeDiscontinuity = false
+        }
+        let base = desired.isNumeric ? desired : CMClockGetTime(CMClockGetHostTimeClock())
+        let chosen: CMTime
+        if lastEmittedPts.isValid && CMTimeCompare(base, lastEmittedPts) <= 0 {
+            let minStep = CMTime(value: 1, timescale: 1000)
+            chosen = CMTimeAdd(lastEmittedPts, minStep)
+            flags.insert(.time)
+        } else {
+            chosen = base
+        }
+        lastEmittedPts = chosen
+        return (chosen, flags)
+    }
+
+    private func emitGapFillFrameLocked() {
+        guard !tornDown, sinkActive, constantFpsEnabled, sourceClientCount > 0,
+            let pb = latestSinkPixelBuffer,
+            let desc = latestSinkFormatDesc
+        else {
+            stopCfrPacingTimerLocked()
+            return
+        }
+
+        // Stop repeating frozen frames if the upstream source has stalled.
+        let nowWall = CFAbsoluteTimeGetCurrent()
+        if lastSinkFrameWallTime > 0 && (nowWall - lastSinkFrameWallTime) > Self.cfrStallTimeoutSeconds {
+            stopCfrPacingTimerLocked()
+            latestSinkPixelBuffer = nil
+            latestSinkFormatDesc = nil
+            return
+        }
+
+        let dur = activeOutputFormat.frameDuration
+        let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
+        let desiredPts: CMTime
+        if lastEmittedPts.isValid {
+            let stepped = CMTimeAdd(lastEmittedPts, dur)
+            desiredPts = abs(stepped.seconds - hostNow.seconds) > max(dur.seconds * 2.0, 0.05) ? hostNow : stepped
+        } else {
+            desiredPts = hostNow
+        }
+        let (pts, flags) = nextMonotonicPtsLocked(desired: desiredPts)
+
+        var timing = CMSampleTimingInfo(
+            duration: dur,
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+        var sb: CMSampleBuffer?
+        let status = CMSampleBufferCreateForImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pb,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: desc,
+            sampleTiming: &timing,
+            sampleBufferOut: &sb
+        )
+        if status == noErr, let sample = sb {
+            let hostNs = UInt64(max(0.0, pts.seconds) * Double(NSEC_PER_SEC))
+            activeSourceStream.stream.send(sample, discontinuity: flags, hostTimeInNanoseconds: hostNs)
+        }
+    }
+
     private func pollSinkLocked() {
         guard !tornDown, sinkActive, !inFlightConsume, let client = sinkClient else { return }
         inFlightConsume = true
+        let expectedGen = sinkGeneration
         sinkStream.stream.consumeSampleBuffer(from: client) {
             [weak self] sampleBuffer, sequenceNumber, _, _, _ in
             guard let self else { return }
             self.workQueue.async {
                 self.inFlightConsume = false
+                guard self.sinkGeneration == expectedGen else { return }
                 if let sb = sampleBuffer {
                     self.handleConsumedSampleLocked(sb, sequenceNumber: sequenceNumber)
+                    if self.immediateDrainCount < 1 {
+                        self.immediateDrainCount += 1
+                        self.pollSinkLocked()
+                    }
+                } else {
+                    self.immediateDrainCount = 0
                 }
             }
         }
@@ -477,12 +682,43 @@ final class NadirCameraDeviceSource: NSObject, CMIOExtensionDeviceSource, @unche
             hostTimeInNanoseconds: nowNs
         )
 
+        if constantFpsEnabled {
+            if let pb = CMSampleBufferGetImageBuffer(sampleBuffer), let desc = sampleBuffer.formatDescription {
+                latestSinkPixelBuffer = pb
+                latestSinkFormatDesc = desc
+                lastSinkFrameWallTime = CFAbsoluteTimeGetCurrent()
+            }
+        }
+
         if sourceClientCount > 0 {
-            let pts = sampleBuffer.presentationTimeStamp
-            let hostNs = pts.isNumeric
-                ? UInt64(max(0.0, pts.seconds) * Double(NSEC_PER_SEC))
-                : nowNs
-            activeSourceStream.stream.send(sampleBuffer, discontinuity: [], hostTimeInNanoseconds: hostNs)
+            let rawPts = sampleBuffer.presentationTimeStamp
+            let desiredPts = rawPts.isNumeric ? rawPts : now
+            let (pts, flags) = nextMonotonicPtsLocked(desired: desiredPts)
+            let hostNs = UInt64(max(0.0, pts.seconds) * Double(NSEC_PER_SEC))
+
+            if rawPts.isNumeric && CMTimeCompare(pts, rawPts) == 0 {
+                activeSourceStream.stream.send(sampleBuffer, discontinuity: flags, hostTimeInNanoseconds: hostNs)
+            } else {
+                var timing = CMSampleTimingInfo(
+                    duration: activeOutputFormat.frameDuration,
+                    presentationTimeStamp: pts,
+                    decodeTimeStamp: .invalid
+                )
+                var retimed: CMSampleBuffer?
+                if CMSampleBufferCreateCopyWithNewTiming(
+                    allocator: kCFAllocatorDefault,
+                    sampleBuffer: sampleBuffer,
+                    sampleTimingEntryCount: 1,
+                    sampleTimingArray: &timing,
+                    sampleBufferOut: &retimed
+                ) == noErr, let copy = retimed {
+                    activeSourceStream.stream.send(copy, discontinuity: flags, hostTimeInNanoseconds: hostNs)
+                }
+            }
+
+            if constantFpsEnabled && latestSinkPixelBuffer != nil {
+                armCfrGapFillTimerLocked()
+            }
         }
 
         sinkStream.stream.notifyScheduledOutputChanged(scheduled)

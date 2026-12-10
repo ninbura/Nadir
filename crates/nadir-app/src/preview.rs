@@ -189,7 +189,7 @@ impl Default for PreviewSnapshot {
     }
 }
 
-enum PreviewCmd {
+pub(crate) enum PreviewCmd {
     RefreshDevices,
     Start(CaptureStartParams),
     UpdateOutputs {
@@ -200,6 +200,7 @@ enum PreviewCmd {
     SyncVirtualCameras(Vec<VirtualCameraConfig>),
     SetLockConfig(bool),
     RefreshExtensionStatus,
+    RespawnForExtension,
     InstallExtension,
     Stop,
     Shutdown,
@@ -294,9 +295,10 @@ impl PreviewRuntime {
             snapshot: PreviewSnapshot::default(),
         }));
         let worker_shared = Arc::clone(&shared);
+        let worker_tx = tx.clone();
         let thread = std::thread::Builder::new()
             .name("nadir-preview".to_owned())
-            .spawn(move || run_preview_worker(rx, worker_shared))
+            .spawn(move || run_preview_worker(rx, worker_tx, worker_shared))
             .ok();
 
         let handle = PreviewHandle { tx, shared };
@@ -502,17 +504,21 @@ fn downscale_bgra(
     (dst, dst_w, dst_h)
 }
 
-fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPreviewState>>) {
+fn run_preview_worker(
+    rx: mpsc::Receiver<PreviewCmd>,
+    cmd_tx: mpsc::Sender<PreviewCmd>,
+    shared: Arc<Mutex<SharedPreviewState>>,
+) {
     #[cfg(target_os = "macos")]
     {
         if let Some(helper_path) = locate_helper_binary() {
-            match MacCaptureHelper::spawn(&helper_path, Arc::clone(&shared)) {
+            match MacCaptureHelper::spawn(&helper_path, Arc::clone(&shared), cmd_tx.clone()) {
                 Ok(helper) => {
                     tracing::info!(
                         "using native macOS capture helper at {}",
                         helper_path.display()
                     );
-                    run_macos_helper_worker(rx, shared, helper, helper_path);
+                    run_macos_helper_worker(rx, cmd_tx, shared, helper, helper_path);
                     return;
                 }
                 Err(err) => {
@@ -529,17 +535,93 @@ fn run_preview_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPr
             }
         }
     }
+    drop(cmd_tx);
     run_ccap_worker(rx, shared);
+}
+
+#[cfg(target_os = "macos")]
+fn respawn_macos_helper(
+    helper: &mut MacCaptureHelper,
+    helper_path: &std::path::Path,
+    shared: &Arc<Mutex<SharedPreviewState>>,
+    cmd_tx: &mpsc::Sender<PreviewCmd>,
+    last_start: &mut Option<CaptureStartParams>,
+    last_roster: Option<&[VirtualCameraConfig]>,
+) -> Result<(), String> {
+    let fresh = MacCaptureHelper::spawn(helper_path, Arc::clone(shared), cmd_tx.clone())?;
+    // Replace and shut down the old helper before restarting capture so AVFoundation locks release cleanly.
+    let old = std::mem::replace(helper, fresh);
+    old.shutdown();
+
+    let _ = helper.list_devices();
+    if let Some(roster) = last_roster {
+        let _ = helper.sync_virtual_cameras(roster);
+    }
+    let _ = helper.extension_status();
+    if let Some(params) = last_start.as_ref()
+        && let Err(err) = helper.start(params)
+    {
+        *last_start = None;
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn run_macos_helper_worker(
     rx: mpsc::Receiver<PreviewCmd>,
+    cmd_tx: mpsc::Sender<PreviewCmd>,
     shared: Arc<Mutex<SharedPreviewState>>,
     mut helper: MacCaptureHelper,
     helper_path: std::path::PathBuf,
 ) {
-    while let Ok(cmd) = rx.recv() {
+    let mut last_start: Option<CaptureStartParams> = None;
+    let mut last_roster: Option<Vec<VirtualCameraConfig>> = None;
+    let mut last_auto_ext_respawn: Option<Instant> = None;
+    let mut ext_discovery_retries: u8 = 0;
+
+    loop {
+        let cmd = if ext_discovery_retries > 0 {
+            match rx.recv_timeout(Duration::from_millis(1500)) {
+                Ok(cmd) => cmd,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let count = shared
+                        .lock()
+                        .ok()
+                        .map(|s| s.snapshot.extension_status.registered_device_count)
+                        .unwrap_or(0);
+                    if count > 0 {
+                        ext_discovery_retries = 0;
+                        if let Some(roster) = last_roster.as_deref() {
+                            let _ = helper.sync_virtual_cameras(roster);
+                        }
+                    } else {
+                        ext_discovery_retries = ext_discovery_retries.saturating_sub(1);
+                        let _ = helper.extension_status();
+                        if let Some(roster) = last_roster.as_deref() {
+                            let _ = helper.sync_virtual_cameras(roster);
+                        }
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            }
+        };
+
+        // Drop stale saved start params if the previous start failed asynchronously.
+        if let Ok(s) = shared.lock()
+            && !s.snapshot.running
+            && s.snapshot.error.is_some()
+        {
+            last_start = None;
+        }
+
+        let mut already_respawned = false;
         let res = match &cmd {
             PreviewCmd::Shutdown => {
                 helper.shutdown();
@@ -547,6 +629,8 @@ fn run_macos_helper_worker(
             }
             PreviewCmd::RefreshDevices => helper.list_devices(),
             PreviewCmd::Start(params) => {
+                last_start = Some(params.clone());
+                last_roster = Some(params.virtual_cameras.clone());
                 if let Ok(mut s) = shared.lock() {
                     s.snapshot.capture_resolution = params.capture_resolution;
                     s.snapshot.target_fps = params.capture_fps;
@@ -562,6 +646,12 @@ fn run_macos_helper_worker(
                 preview_resolution,
                 virtual_cameras,
             } => {
+                last_roster = Some(virtual_cameras.clone());
+                if let Some(params) = last_start.as_mut() {
+                    params.preview_enabled = *preview_enabled;
+                    params.preview_resolution = *preview_resolution;
+                    params.virtual_cameras = virtual_cameras.clone();
+                }
                 if let Ok(mut s) = shared.lock() {
                     s.snapshot.target_resolution = *preview_resolution;
                     if !*preview_enabled {
@@ -571,21 +661,94 @@ fn run_macos_helper_worker(
                 }
                 helper.update_outputs(*preview_enabled, *preview_resolution, virtual_cameras)
             }
-            PreviewCmd::SyncVirtualCameras(roster) => helper.sync_virtual_cameras(roster),
+            PreviewCmd::SyncVirtualCameras(roster) => {
+                last_roster = Some(roster.clone());
+                if let Some(params) = last_start.as_mut() {
+                    params.virtual_cameras = roster.clone();
+                }
+                helper.sync_virtual_cameras(roster)
+            }
             PreviewCmd::SetLockConfig(lock_config) => {
+                if let Some(params) = last_start.as_mut() {
+                    params.lock_config = *lock_config;
+                }
                 if let Ok(mut s) = shared.lock() {
                     s.snapshot.lock_capture_config = *lock_config;
                     s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
                 }
                 helper.set_lock_config(*lock_config)
             }
-            PreviewCmd::RefreshExtensionStatus => helper.extension_status(),
-            PreviewCmd::InstallExtension => helper.install_extension(),
+            PreviewCmd::RefreshExtensionStatus => {
+                // CoreMediaIO inside an already-running helper may not discover a newly approved
+                // CMIOExtension until the helper process respawns. Never kill the helper while
+                // activation or System Settings approval is pending.
+                let should_respawn = shared.lock().ok().is_some_and(|s| {
+                    s.snapshot.extension_status.registered_device_count == 0
+                        && !matches!(
+                            s.snapshot.extension_status.state,
+                            ExtensionState::Installing | ExtensionState::NeedsApproval
+                        )
+                });
+                if should_respawn {
+                    tracing::info!(
+                        "respawning macOS capture helper to refresh CoreMediaIO extension discovery"
+                    );
+                    already_respawned = true;
+                    ext_discovery_retries = 2;
+                    respawn_macos_helper(
+                        &mut helper,
+                        &helper_path,
+                        &shared,
+                        &cmd_tx,
+                        &mut last_start,
+                        last_roster.as_deref(),
+                    )
+                } else {
+                    helper.extension_status()
+                }
+            }
+            PreviewCmd::RespawnForExtension => {
+                let on_cooldown =
+                    last_auto_ext_respawn.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                if on_cooldown {
+                    ext_discovery_retries = ext_discovery_retries.max(3);
+                    Ok(())
+                } else {
+                    tracing::info!(
+                        "extension activated; respawning macOS capture helper so CoreMediaIO discovers virtual cameras"
+                    );
+                    last_auto_ext_respawn = Some(Instant::now());
+                    already_respawned = true;
+                    ext_discovery_retries = 3;
+                    if let Ok(mut s) = shared.lock() {
+                        s.snapshot.extension_status.state = ExtensionState::Installing;
+                        s.snapshot.extension_status.message =
+                            Some("Activating virtual camera extension…".to_owned());
+                        s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
+                    }
+                    respawn_macos_helper(
+                        &mut helper,
+                        &helper_path,
+                        &shared,
+                        &cmd_tx,
+                        &mut last_start,
+                        last_roster.as_deref(),
+                    )
+                }
+            }
+            PreviewCmd::InstallExtension => {
+                ext_discovery_retries = 0;
+                helper.install_extension()
+            }
             PreviewCmd::Stop => {
+                last_start = None;
                 if let Ok(mut s) = shared.lock() {
                     s.snapshot.running = false;
                     s.snapshot.fps = 0.0;
                     s.snapshot.lock_state = CaptureLockState::Idle;
+                    s.snapshot.latest_frame = None;
+                    s.snapshot.source_resolution = None;
+                    s.snapshot.render_resolution = None;
                     s.snapshot.active_virtual_cameras.clear();
                     s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
                 }
@@ -593,31 +756,44 @@ fn run_macos_helper_worker(
             }
         };
         if let Err(err) = res {
+            if already_respawned {
+                if let Ok(mut s) = shared.lock() {
+                    s.snapshot.error = Some(err);
+                    s.snapshot.meta_seq = s.snapshot.meta_seq.wrapping_add(1);
+                }
+                continue;
+            }
             tracing::warn!("macOS capture helper command failed ({err}); attempting respawn");
-            match MacCaptureHelper::spawn(&helper_path, Arc::clone(&shared)) {
-                Ok(mut fresh) => {
+            match MacCaptureHelper::spawn(&helper_path, Arc::clone(&shared), cmd_tx.clone()) {
+                Ok(fresh) => {
+                    let old = std::mem::replace(&mut helper, fresh);
+                    old.shutdown();
+                    if let Some(roster) = last_roster.as_deref() {
+                        let _ = helper.sync_virtual_cameras(roster);
+                    }
                     let retry = match &cmd {
-                        PreviewCmd::RefreshDevices => fresh.list_devices(),
-                        PreviewCmd::Start(params) => fresh.start(params),
+                        PreviewCmd::RefreshDevices => helper.list_devices(),
+                        PreviewCmd::Start(params) => helper.start(params),
                         PreviewCmd::UpdateOutputs {
                             preview_enabled,
                             preview_resolution,
                             virtual_cameras,
-                        } => fresh.update_outputs(
+                        } => helper.update_outputs(
                             *preview_enabled,
                             *preview_resolution,
                             virtual_cameras,
                         ),
                         PreviewCmd::SyncVirtualCameras(roster) => {
-                            fresh.sync_virtual_cameras(roster)
+                            helper.sync_virtual_cameras(roster)
                         }
-                        PreviewCmd::SetLockConfig(lock) => fresh.set_lock_config(*lock),
-                        PreviewCmd::RefreshExtensionStatus => fresh.extension_status(),
-                        PreviewCmd::InstallExtension => fresh.install_extension(),
-                        PreviewCmd::Stop => fresh.stop(),
+                        PreviewCmd::SetLockConfig(lock) => helper.set_lock_config(*lock),
+                        PreviewCmd::RefreshExtensionStatus | PreviewCmd::RespawnForExtension => {
+                            helper.extension_status()
+                        }
+                        PreviewCmd::InstallExtension => helper.install_extension(),
+                        PreviewCmd::Stop => helper.stop(),
                         PreviewCmd::Shutdown => Ok(()),
                     };
-                    helper = fresh;
                     if let Err(retry_err) = retry
                         && let Ok(mut s) = shared.lock()
                     {
@@ -829,7 +1005,7 @@ fn run_ccap_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPrevi
                     refresh_device_list_ccap(&shared);
                 }
                 PreviewCmd::Stop => {
-                    stop_active_provider(&mut provider, &shared, false);
+                    stop_active_provider(&mut provider, &shared, true);
                 }
                 PreviewCmd::Start(params) => {
                     stop_active_provider(&mut provider, &shared, false);
@@ -865,7 +1041,9 @@ fn run_ccap_worker(rx: mpsc::Receiver<PreviewCmd>, shared: Arc<Mutex<SharedPrevi
                         state.snapshot.meta_seq = state.snapshot.meta_seq.wrapping_add(1);
                     }
                 }
-                PreviewCmd::SyncVirtualCameras(_) | PreviewCmd::RefreshExtensionStatus => {}
+                PreviewCmd::SyncVirtualCameras(_)
+                | PreviewCmd::RefreshExtensionStatus
+                | PreviewCmd::RespawnForExtension => {}
                 PreviewCmd::InstallExtension => {
                     if let Ok(mut state) = shared.lock() {
                         state.snapshot.extension_status = ExtensionStatus {

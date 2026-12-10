@@ -10,6 +10,7 @@ struct VirtualCameraTarget: Codable, Equatable {
     let name: String
     let enabled: Bool
     let outputResolution: [Int]?
+    let constantFps: Bool?
 }
 
 struct RosterEntry: Codable, Equatable {
@@ -17,6 +18,7 @@ struct RosterEntry: Codable, Equatable {
     let sourceStreamId: String
     let sinkStreamId: String
     let name: String
+    let constantFps: Bool?
 }
 
 struct HelperCommand: Decodable {

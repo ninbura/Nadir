@@ -188,12 +188,13 @@ pub enum BackendRequest {
     },
     /// Add a new dynamic virtual camera to `config.virtual_cameras`.
     AddVirtualCamera { name: String },
-    /// Update a dynamic virtual camera's name, enable state, or output resolution.
+    /// Update a dynamic virtual camera's name, enable state, output resolution, or CFR pacing.
     UpdateVirtualCamera {
         id: Uuid,
         name: String,
         enabled: bool,
         output_resolution: Option<(u32, u32)>,
+        constant_fps: bool,
     },
     /// Remove a dynamic virtual camera (primary bootstrap device cannot be removed).
     RemoveVirtualCamera { id: Uuid },
@@ -272,6 +273,11 @@ impl BackendHandle {
     /// Cheap zero-clone accessor for the current latched [`AxisLock`] (used by the 50 Hz gamepad loop).
     pub fn axis_lock(&self) -> AxisLock {
         self.snapshot_rx.borrow().status.axis_lock
+    }
+
+    /// Cheap zero-clone accessor for the active camera's current [`PowerState`].
+    pub fn power_state(&self) -> PowerState {
+        self.snapshot_rx.borrow().status.power_state
     }
 
     /// Borrow a clone of the latest [`AppSnapshot`].
@@ -522,19 +528,21 @@ impl BackendHandle {
         let _ = self.tx.send(BackendRequest::AddVirtualCamera { name });
     }
 
-    /// Update an existing virtual camera's name, enabled state, or output resolution.
+    /// Update an existing virtual camera's name, enabled state, output resolution, or CFR pacing.
     pub fn update_virtual_camera(
         &self,
         id: Uuid,
         name: String,
         enabled: bool,
         output_resolution: Option<(u32, u32)>,
+        constant_fps: bool,
     ) {
         let _ = self.tx.send(BackendRequest::UpdateVirtualCamera {
             id,
             name,
             enabled,
             output_resolution,
+            constant_fps,
         });
     }
 
@@ -3168,6 +3176,7 @@ async fn run_backend_loop(
                         name,
                         enabled,
                         output_resolution,
+                        constant_fps,
                     } => {
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
@@ -3180,6 +3189,7 @@ async fn run_backend_loop(
                                 }
                                 vc.enabled = enabled;
                                 vc.output_resolution = output_resolution;
+                                vc.constant_fps = constant_fps;
                             }
                             if let Err(err) = cfg.save(&eng.config_path) {
                                 tracing::warn!("failed to save virtual camera config: {err}");

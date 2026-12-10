@@ -65,12 +65,12 @@ final class NadirCameraSourceStream: NSObject, CMIOExtensionStreamSource, @unche
 
     func startStream() throws {
         guard let deviceSource = device.source as? NadirCameraDeviceSource else { return }
-        deviceSource.startStreaming()
+        deviceSource.startStreaming(from: self)
     }
 
     func stopStream() throws {
         guard let deviceSource = device.source as? NadirCameraDeviceSource else { return }
-        deviceSource.stopStreaming()
+        deviceSource.stopStreaming(from: self)
     }
 }
 
@@ -124,7 +124,7 @@ final class NadirCameraSinkStream: NSObject, CMIOExtensionStreamSource, @uncheck
             props.frameDuration = CMTime(value: 1, timescale: NadirCameraConstants.defaultFrameRate)
         }
         if properties.contains(.streamSinkBufferQueueSize) {
-            props.sinkBufferQueueSize = 2
+            props.sinkBufferQueueSize = 3
         }
         if properties.contains(.streamSinkBuffersRequiredForStartup) {
             props.sinkBuffersRequiredForStartup = 1

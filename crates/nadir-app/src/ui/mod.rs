@@ -152,6 +152,7 @@ pub struct NadirView {
     img_anti_flicker: AntiFlickerMode,
     img_hdr: bool,
     last_hydrated_image: Option<ImageSettings>,
+    fps_below_target_hint: bool,
 
     _poll_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -833,8 +834,29 @@ impl NadirView {
             img_anti_flicker: AntiFlickerMode::Off,
             img_hdr: false,
             last_hydrated_image: None,
+            fps_below_target_hint: false,
             _poll_task: poll_task,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn update_fps_hint_hysteresis(&mut self) {
+        let snap = &self.preview_snapshot;
+        let Some(target) = snap.target_fps else {
+            self.fps_below_target_hint = false;
+            return;
+        };
+        if !snap.running || !self.exp_auto || snap.fps <= 1.0 {
+            self.fps_below_target_hint = false;
+            return;
+        }
+        let target_f = target as f32;
+        if self.fps_below_target_hint {
+            if snap.fps >= target_f - 2.0 {
+                self.fps_below_target_hint = false;
+            }
+        } else if snap.fps < target_f - 6.0 {
+            self.fps_below_target_hint = true;
         }
     }
 
@@ -1217,6 +1239,7 @@ impl NadirView {
                 self.last_preview_seq = next_prev.frame_seq;
                 self.last_preview_meta_seq = next_prev.meta_seq;
                 self.preview_snapshot = next_prev;
+                self.update_fps_hint_hysteresis();
                 changed = true;
             }
         } else {
@@ -1226,6 +1249,7 @@ impl NadirView {
             if meta_changed {
                 self.last_preview_meta_seq = next_prev.meta_seq;
                 self.preview_snapshot = next_prev;
+                self.update_fps_hint_hysteresis();
                 changed = true;
             }
         }
@@ -1241,6 +1265,15 @@ impl NadirView {
                 self.confirm_sleep = false;
                 self.pan_tilt_dirty = false;
                 self.focus_values.clear();
+            }
+
+            if !camera_switched
+                && next.status.power_state == PowerState::Hibernating
+                && self.snapshot.status.power_state != PowerState::Hibernating
+            {
+                // Stop UVC capture on confirmed hibernation (even if capture was still starting)
+                // so preview doesn't hold a frozen frame and virtual cameras show their standby card.
+                self.preview.stop();
             }
 
             if next.config.theme != self.active_theme {
@@ -3188,6 +3221,7 @@ impl NadirView {
             let vc_name = vc.name.clone();
             let vc_enabled = vc.enabled;
             let vc_res = vc.output_resolution;
+            let vc_cfr = vc.constant_fps;
             let is_primary = vc_id == DEFAULT_VIRTUAL_CAMERA_ID;
             let is_editing = self.editing_vcam_id == Some(vc_id);
             let is_live = snap
@@ -3238,6 +3272,7 @@ impl NadirView {
                                             next_name,
                                             enabled_copy,
                                             vc_res,
+                                            vc_cfr,
                                         );
                                         this.editing_vcam_id = None;
                                         cx.notify();
@@ -3264,8 +3299,13 @@ impl NadirView {
                         .xsmall()
                         .label("Match")
                         .on_click(cx.listener(move |this, _, _, _| {
-                            this.backend
-                                .update_virtual_camera(vc_id, n.clone(), vc_enabled, None);
+                            this.backend.update_virtual_camera(
+                                vc_id,
+                                n.clone(),
+                                vc_enabled,
+                                None,
+                                vc_cfr,
+                            );
                         }));
                     if vc_res.is_none() {
                         b = b.primary();
@@ -3284,12 +3324,34 @@ impl NadirView {
                                     n.clone(),
                                     vc_enabled,
                                     Some((w, h)),
+                                    vc_cfr,
                                 );
                             }));
                     if vc_res == Some((w, h)) {
                         b = b.primary();
                     }
                     res_row = res_row.child(b);
+                }
+
+                let name_for_cfr = vc_name.clone();
+                let mut cfr_btn = Button::new(SharedString::from(format!("vcam-cfr-{vc_id}")))
+                    .xsmall()
+                    .label(if vc_cfr {
+                        "Pacing: Constant FPS"
+                    } else {
+                        "Pacing: Pass-through"
+                    })
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.backend.update_virtual_camera(
+                            vc_id,
+                            name_for_cfr.clone(),
+                            vc_enabled,
+                            vc_res,
+                            !vc_cfr,
+                        );
+                    }));
+                if vc_cfr {
+                    cfr_btn = cfr_btn.primary();
                 }
 
                 let mut actions = div()
@@ -3306,6 +3368,7 @@ impl NadirView {
                                     name_for_toggle.clone(),
                                     !vc_enabled,
                                     vc_res,
+                                    vc_cfr,
                                 );
                             }));
                         if vc_enabled {
@@ -3355,7 +3418,8 @@ impl NadirView {
                             )
                             .child(actions),
                     )
-                    .child(res_row);
+                    .child(res_row)
+                    .child(div().flex().items_center().child(cfr_btn));
             }
 
             list = list.child(row);
@@ -3421,7 +3485,7 @@ impl NadirView {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Changing capture resolution or FPS refreshes virtual camera formats for connected apps."),
+                    .child("Pass-through has lowest latency; Constant FPS fills brief dips smoothly for Discord/Zoom. Changing capture resolution or FPS refreshes connected apps."),
             )
             .child(
                 div()
@@ -3681,6 +3745,21 @@ impl NadirView {
             div().text_xs().text_color(col).child(warn.clone())
         });
 
+        let fps_hint = if self.fps_below_target_hint
+            && let Some(target_fps) = snap.target_fps
+        {
+            Some(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "Source is below {target_fps} fps — Auto Exposure can slow shutter in low light. Switch to Manual exposure with a fast shutter for locked sensor FPS (or enable Constant FPS on a virtual camera to smooth cadence)."
+                    )),
+            )
+        } else {
+            None
+        };
+
         let viewport = if let Some(frame) = &self.rendered_preview_frame {
             div()
                 .w_full()
@@ -3703,6 +3782,8 @@ impl NadirView {
                         "Waiting for frames ({})…",
                         format_resolution_label(current_cap_res)
                     )
+                } else if self.snapshot.status.power_state == PowerState::Hibernating {
+                    "Camera is sleeping — wake the camera to stream.".to_owned()
                 } else {
                     "Click Start to stream the UVC feed.".to_owned()
                 }
@@ -3817,6 +3898,7 @@ impl NadirView {
                         ),
                 )
                 .children(warning_el)
+                .children(fps_hint)
                 .child(viewport)
                 .child(
                     div()
@@ -4540,9 +4622,16 @@ impl NadirView {
                             .checked(self.exp_auto)
                             .on_change(cx.listener(|this, v: &bool, _, cx| {
                                 this.exp_auto = *v;
+                                this.update_fps_hint_hysteresis();
                                 cx.notify();
                             })),
                     )
+                    .children(self.exp_auto.then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Auto Exposure may lower camera FPS in dim lighting. Switch to Manual with a fast shutter for a locked sensor frame rate.")
+                    }))
                     .child(numeric_slider_row(
                         "EV Compensation",
                         "EV",
