@@ -8,8 +8,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable as _, StyledExt as _, TitleBar};
 use gpui_kit::{
-    Context, IntoElement, ObjectFit, ParentElement as _, Render, RenderImage, SharedString,
-    Styled as _, StyledImage as _, Task, Window, div, img, px, rgb,
+    Context, InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _,
+    Render, RenderImage, SharedString, Styled as _, StyledImage as _, Task, Window, div, img, px,
+    rgb,
 };
 
 use crate::backend::BackendHandle;
@@ -454,6 +455,13 @@ impl Render for PreviewWindowView {
                             .flex_shrink_0()
                             .items_center()
                             .gap_1p5()
+                            // Prevent rapid clicks on title-bar buttons from triggering window zoom.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .child(
                                 Button::new("popout-refresh-devs")
                                     .xsmall()

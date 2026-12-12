@@ -1711,23 +1711,34 @@ impl NadirView {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child({
-                                let mut b = Button::new("hamburger-menu")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::Menu))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.menu_open = !this.menu_open;
-                                        if this.menu_open {
-                                            this.camera_bar_open = false;
+                            // Stop mouse-down/up propagation on interactive title-bar controls so
+                            // rapid clicks never bubble to TitleBar's double-click zoom handler.
+                            .child(
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child({
+                                        let mut b = Button::new("hamburger-menu")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(Icon::new(IconName::Menu))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.menu_open = !this.menu_open;
+                                                if this.menu_open {
+                                                    this.camera_bar_open = false;
+                                                }
+                                                cx.notify();
+                                            }));
+                                        if self.menu_open {
+                                            b = b.primary();
                                         }
-                                        cx.notify();
-                                    }));
-                                if self.menu_open {
-                                    b = b.primary();
-                                }
-                                b
-                            })
+                                        b
+                                    }),
+                            )
                             .child(div().text_sm().font_semibold().child("Nadir"))
                             .child(
                                 div()
@@ -1750,6 +1761,12 @@ impl NadirView {
                                         theme.border
                                     })
                                     .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.camera_bar_open = !this.camera_bar_open;
                                         if this.camera_bar_open {
@@ -1773,6 +1790,12 @@ impl NadirView {
                             .flex()
                             .items_center()
                             .gap_1p5()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .child(preview_btn)
                             .child(
                                 Button::new("popout-preview")
@@ -2640,9 +2663,9 @@ impl NadirView {
                                                 .border_color(theme.border)
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child("L-Stick: Pan/Tilt • L1/R1: Axis Lock • L2/R2: Zoom")
-                                                .child("D-Pad: 1° Nudge • R-Stick X: Roll (R3: 0°)")
-                                                .child("A/X: Next/Prev Shot • Y: Save • B: STOP"),
+                                                .child("L-Stick / D-Pad: Pan/Tilt • L1/R1: Axis Lock • L2/R2: Zoom")
+                                                .child("R-Stick X: Roll (R3: 0°) • A/X: Next/Prev Shot")
+                                                .child("Y: Save • B: STOP"),
                                         ),
                                 )
                                 // Local WS API + Hardware Boot Home

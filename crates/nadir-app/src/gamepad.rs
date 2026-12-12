@@ -20,9 +20,12 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::backend::{BackendHandle, CommandError, GAMEPAD_CALLER_ID};
+use crate::steam_controller::{SteamControllerManager, is_triton_product};
 
-/// Polling wait budget per iteration of the dedicated gamepad OS thread.
+/// Polling wait budget per iteration of the dedicated gamepad OS thread when idle.
 const POLL_TIMEOUT: Duration = Duration::from_millis(20);
+/// Shorter polling interval while a direct HID Steam Controller is open so input feels responsive.
+const HID_ACTIVE_POLL_TIMEOUT: Duration = Duration::from_millis(8);
 /// Upper bound on queued `gilrs` events drained per tick so sustained input cannot starve shutdown.
 const MAX_EVENTS_PER_TICK: usize = 64;
 /// Minimum spacing between intermediate continuous jog updates (~25 Hz) so high-rate
@@ -30,20 +33,24 @@ const MAX_EVENTS_PER_TICK: usize = 64;
 const MIN_JOG_INTERVAL: Duration = Duration::from_millis(40);
 /// Minimum pan/tilt delta before emitting an intermediate jog update ahead of heartbeat.
 const JOG_CHANGE_EPS: f64 = 0.02;
-/// Analog trigger deadzone (`L2` / `R2`).
-const TRIGGER_DEADZONE: f64 = 0.12;
+/// Analog trigger deadzone (`L2` / `R2`), kept low so light presses start smoothly.
+const TRIGGER_DEADZONE: f64 = 0.06;
 /// Pause after a zoom nudge finishes before dispatching the next sequential nudge.
-const ZOOM_STEP_PAUSE: Duration = Duration::from_millis(60);
+const ZOOM_STEP_PAUSE: Duration = Duration::from_millis(40);
+/// Minimum per-step zoom delta (matches Tail 2 `0.01x` HTTP zoom resolution).
+const ZOOM_MIN_DELTA: f64 = 0.01;
+/// Full-depression per-step zoom lookahead (`0.60x` at ~20 Hz keeps the lens at max motor speed).
+const ZOOM_MAX_DELTA: f64 = 0.60;
+/// Maximum HTTP zoom speed supported by Tail 2 firmware (`PUT /camera/sdk/ptz/zoom`).
+const MAX_HTTP_ZOOM_SPEED: u8 = 10;
 /// Backoff after a failed zoom/roll command (e.g. camera disconnected) so holding a
 /// trigger or stick does not churn backend tasks.
 const ERROR_RETRY_BACKOFF: Duration = Duration::from_millis(400);
-/// Right-stick X deadzone for sequential roll-trim nudges.
-const ROLL_STICK_DEADZONE: f64 = 0.35;
+/// Right-stick X deadzone for proportional roll-trim motion.
+const ROLL_STICK_DEADZONE: f64 = 0.20;
 /// Pause after a right-stick roll nudge finishes before dispatching the next step.
-const ROLL_STEP_PAUSE: Duration = Duration::from_millis(200);
-/// Fine single-axis pan/tilt VISCA nudge size for D-pad taps (degrees).
-const DPAD_NUDGE_DEG: f64 = 1.0;
-/// Roll trim nudge step size (degrees).
+const ROLL_STEP_PAUSE: Duration = Duration::from_millis(50);
+/// Discrete roll trim step size for `Start + D-Pad Left/Right` (degrees).
 const ROLL_NUDGE_DEG: f64 = 0.5;
 
 /// Live gamepad connection and control status exposed to the desktop UI.
@@ -225,11 +232,13 @@ pub enum GamepadAction {
     EmergencyStop,
     /// Update the latched single-axis lock mode (`Command::SetAxisLock`).
     SetAxisLock(AxisLock),
-    /// Fine single-axis VISCA pan or tilt nudge (`D-Pad`).
-    PanTiltNudge { axis: NudgeAxis, delta: f64 },
     /// Sequential proportional zoom nudge (`L2` / `R2`).
     ZoomNudge { delta: f64, speed: u8 },
-    /// Roll trim nudge (`Right Stick X` or `Start + D-Pad Left/Right`).
+    /// Halt an in-flight trigger zoom at the current ratio (always permitted past focus gates).
+    BrakeZoom,
+    /// Continuous proportional right-stick roll step (fast interactive HTTP update).
+    RollStep { delta: f64 },
+    /// Discrete verified roll trim nudge (`Start + D-Pad Left/Right`).
     RollNudge { delta: f64 },
     /// Set absolute roll trim angle (e.g. `0.0°` on `R3` / `Start + D-Pad Down`).
     SetRoll(f64),
@@ -314,13 +323,20 @@ pub struct GamepadProcessor {
     raw_right_x: f64,
     left_trigger: f64,
     right_trigger: f64,
+    left_trigger_analog: bool,
+    right_trigger_analog: bool,
     left_bumper: bool,
     right_bumper: bool,
     select_held: bool,
     start_held: bool,
+    /// Currently held plain D-pad directions ordered oldest -> newest so rolling between
+    /// adjacent directions stays strictly single-axis (most recently pressed wins).
+    dpad_held: Vec<GamepadButton>,
 
-    // Jog tracking & safety latches
+    // Jog & zoom tracking + safety latches
     jog_active: bool,
+    zoom_active: bool,
+    zoom_brake_pending: bool,
     last_jog_sent: Option<Instant>,
     last_jog_vector: Option<(f64, f64, AxisLock)>,
     suppress_stick_until_centered: bool,
@@ -344,11 +360,16 @@ impl GamepadProcessor {
             raw_right_x: 0.0,
             left_trigger: 0.0,
             right_trigger: 0.0,
+            left_trigger_analog: false,
+            right_trigger_analog: false,
             left_bumper: false,
             right_bumper: false,
             select_held: false,
             start_held: false,
+            dpad_held: Vec::new(),
             jog_active: false,
+            zoom_active: false,
+            zoom_brake_pending: false,
             last_jog_sent: None,
             last_jog_vector: None,
             suppress_stick_until_centered: false,
@@ -393,7 +414,10 @@ impl GamepadProcessor {
         }
     }
 
-    /// Compute the next proportional trigger zoom step `(delta, visca_speed)` from `L2`/`R2`.
+    /// Compute the next linear proportional trigger zoom step `(delta, http_speed)` from `L2`/`R2`.
+    ///
+    /// Both the step size (`0.01x..=0.60x`) and camera HTTP zoom speed (`1..=10`) scale linearly
+    /// with trigger depression so a light press zooms slowly and a full press runs at max speed.
     pub fn compute_zoom_step(&self) -> Option<(f64, u8)> {
         let l2 = shape_trigger(self.left_trigger);
         let r2 = shape_trigger(self.right_trigger);
@@ -402,10 +426,44 @@ impl GamepadProcessor {
             return None;
         }
         let mag = net.abs().clamp(0.0, 1.0);
-        let delta_mag = ((0.08 + mag * 0.27) * 100.0).round() / 100.0;
+        let delta_mag = ((mag * ZOOM_MAX_DELTA).max(ZOOM_MIN_DELTA) * 100.0).round() / 100.0;
         let delta = delta_mag.copysign(net);
-        let speed = (2.0 + mag * 4.0).round().clamp(1.0, 7.0) as u8;
+        let speed = (1.0 + mag * f64::from(MAX_HTTP_ZOOM_SPEED - 1))
+            .round()
+            .clamp(1.0, f64::from(MAX_HTTP_ZOOM_SPEED)) as u8;
         Some((delta, speed))
+    }
+
+    /// Compute the next proportional right-stick roll trim step (degrees, rounded to `0.1°`).
+    ///
+    /// Scales from `0.3°` just past deadzone up to `1.5°` at full deflection.
+    pub fn compute_roll_step(&self) -> Option<f64> {
+        let abs_x = self.raw_right_x.abs();
+        if abs_x <= ROLL_STICK_DEADZONE {
+            return None;
+        }
+        let t = ((abs_x - ROLL_STICK_DEADZONE) / (1.0 - ROLL_STICK_DEADZONE)).clamp(0.0, 1.0);
+        let step_mag = ((0.3 + t * t * 1.2) * 10.0).round() / 10.0;
+        Some(step_mag.copysign(self.raw_right_x))
+    }
+
+    /// Pure cardinal direction vector from the most recently pressed held D-pad button,
+    /// or `(0.0, 0.0)` if none is held (never diagonal).
+    fn dpad_vector(&self) -> (f64, f64) {
+        match self.dpad_held.last().copied() {
+            Some(GamepadButton::DPadUp) => (0.0, 1.0),
+            Some(GamepadButton::DPadDown) => (0.0, -1.0),
+            Some(GamepadButton::DPadLeft) => (-1.0, 0.0),
+            Some(GamepadButton::DPadRight) => (1.0, 0.0),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    fn request_zoom_brake_if_active(&mut self) {
+        if self.zoom_active {
+            self.zoom_active = false;
+            self.zoom_brake_pending = true;
+        }
     }
 
     /// Update whether gamepad input is active (combining UI enable toggle and window focus gate).
@@ -419,6 +477,7 @@ impl GamepadProcessor {
         self.input_active = active;
         if !active {
             self.clear_jog_tracking();
+            self.request_zoom_brake_if_active();
             self.suppress_stick_until_centered = true;
             self.suppress_triggers_until_released = true;
             actions.push(GamepadAction::StopJogIfOwner);
@@ -430,6 +489,7 @@ impl GamepadProcessor {
     /// between poll ticks): stop any active jog and require neutral before rearming.
     pub fn on_gate_bumped(&mut self) -> Vec<GamepadAction> {
         self.clear_jog_tracking();
+        self.request_zoom_brake_if_active();
         self.suppress_stick_until_centered = true;
         self.suppress_triggers_until_released = true;
         vec![GamepadAction::StopJogIfOwner]
@@ -437,6 +497,10 @@ impl GamepadProcessor {
 
     /// Record completion of the in-flight trigger zoom command.
     pub fn notify_zoom_finished(&mut self, now: Instant, succeeded: bool) {
+        if !succeeded {
+            self.zoom_active = false;
+            self.zoom_brake_pending = false;
+        }
         self.last_zoom_finished = Some((now, succeeded));
     }
 
@@ -465,6 +529,7 @@ impl GamepadProcessor {
             GamepadInputEvent::Disconnected { id } => {
                 self.connected.remove(&id);
                 if self.active_gamepad == Some(id) {
+                    self.request_zoom_brake_if_active();
                     self.reset_active_inputs();
                     self.clear_jog_tracking();
                     self.active_gamepad = self.connected.keys().next().copied();
@@ -503,8 +568,14 @@ impl GamepadProcessor {
                     return actions;
                 }
                 match button {
-                    GamepadButton::LeftTrigger => self.left_trigger = sanitized,
-                    GamepadButton::RightTrigger => self.right_trigger = sanitized,
+                    GamepadButton::LeftTrigger => {
+                        self.left_trigger_analog = true;
+                        self.left_trigger = sanitized;
+                    }
+                    GamepadButton::RightTrigger => {
+                        self.right_trigger_analog = true;
+                        self.right_trigger = sanitized;
+                    }
                     _ => {}
                 }
             }
@@ -519,6 +590,12 @@ impl GamepadProcessor {
                     GamepadButton::RightTrigger => self.right_trigger = 0.0,
                     GamepadButton::Select => self.select_held = false,
                     GamepadButton::Start => self.start_held = false,
+                    GamepadButton::DPadUp
+                    | GamepadButton::DPadDown
+                    | GamepadButton::DPadLeft
+                    | GamepadButton::DPadRight => {
+                        self.dpad_held.retain(|&b| b != button);
+                    }
                     _ => {}
                 }
             }
@@ -541,13 +618,13 @@ impl GamepadProcessor {
                         return actions;
                     }
                     GamepadButton::LeftTrigger => {
-                        if self.left_trigger == 0.0 {
+                        if !self.left_trigger_analog && self.left_trigger == 0.0 {
                             self.left_trigger = 1.0;
                         }
                         return actions;
                     }
                     GamepadButton::RightTrigger => {
-                        if self.right_trigger == 0.0 {
+                        if !self.right_trigger_analog && self.right_trigger == 0.0 {
                             self.right_trigger = 1.0;
                         }
                         return actions;
@@ -560,6 +637,16 @@ impl GamepadProcessor {
                         self.start_held = true;
                         return actions;
                     }
+                    GamepadButton::DPadUp
+                    | GamepadButton::DPadDown
+                    | GamepadButton::DPadLeft
+                    | GamepadButton::DPadRight
+                        if !self.select_held && !self.start_held =>
+                    {
+                        self.dpad_held.retain(|&b| b != button);
+                        self.dpad_held.push(button);
+                        return actions;
+                    }
                     _ => {}
                 }
 
@@ -569,8 +656,9 @@ impl GamepadProcessor {
 
                 match button {
                     GamepadButton::East => {
-                        // Emergency STOP always wins, and latches stick off until recentered.
+                        // Emergency STOP always wins, brakes any in-flight zoom, and latches until neutral.
                         self.clear_jog_tracking();
+                        self.request_zoom_brake_if_active();
                         self.suppress_stick_until_centered = true;
                         self.suppress_triggers_until_released = true;
                         actions.push(GamepadAction::EmergencyStop);
@@ -593,11 +681,6 @@ impl GamepadProcessor {
                     GamepadButton::DPadUp => {
                         if self.select_held {
                             actions.push(GamepadAction::RecallShotByIndex(0));
-                        } else if !self.start_held {
-                            actions.push(GamepadAction::PanTiltNudge {
-                                axis: NudgeAxis::Tilt,
-                                delta: DPAD_NUDGE_DEG,
-                            });
                         }
                     }
                     GamepadButton::DPadRight => {
@@ -607,11 +690,6 @@ impl GamepadProcessor {
                             actions.push(GamepadAction::RollNudge {
                                 delta: ROLL_NUDGE_DEG,
                             });
-                        } else {
-                            actions.push(GamepadAction::PanTiltNudge {
-                                axis: NudgeAxis::Pan,
-                                delta: DPAD_NUDGE_DEG,
-                            });
                         }
                     }
                     GamepadButton::DPadDown => {
@@ -619,11 +697,6 @@ impl GamepadProcessor {
                             actions.push(GamepadAction::RecallShotByIndex(2));
                         } else if self.start_held {
                             actions.push(GamepadAction::SetRoll(0.0));
-                        } else {
-                            actions.push(GamepadAction::PanTiltNudge {
-                                axis: NudgeAxis::Tilt,
-                                delta: -DPAD_NUDGE_DEG,
-                            });
                         }
                     }
                     GamepadButton::DPadLeft => {
@@ -632,11 +705,6 @@ impl GamepadProcessor {
                         } else if self.start_held {
                             actions.push(GamepadAction::RollNudge {
                                 delta: -ROLL_NUDGE_DEG,
-                            });
-                        } else {
-                            actions.push(GamepadAction::PanTiltNudge {
-                                axis: NudgeAxis::Pan,
-                                delta: -DPAD_NUDGE_DEG,
                             });
                         }
                     }
@@ -667,15 +735,25 @@ impl GamepadProcessor {
                 self.clear_jog_tracking();
                 actions.push(GamepadAction::StopJogIfOwner);
             }
+            if self.zoom_brake_pending && !zoom_in_flight {
+                self.zoom_brake_pending = false;
+                actions.push(GamepadAction::BrakeZoom);
+            }
             return actions;
         }
 
-        // Release stick suppression only after both sticks have returned inside deadzone.
+        // Release stick suppression only after both sticks and D-pad have returned to neutral.
+        let (dpad_x, dpad_y) = self.dpad_vector();
         if self.suppress_stick_until_centered {
             let (p, t) = self
                 .stick_config
                 .map_stick(self.raw_pan, self.raw_tilt, AxisLock::Free);
-            if p == 0.0 && t == 0.0 && self.raw_right_x.abs() <= ROLL_STICK_DEADZONE {
+            if p == 0.0
+                && t == 0.0
+                && dpad_x == 0.0
+                && dpad_y == 0.0
+                && self.raw_right_x.abs() <= ROLL_STICK_DEADZONE
+            {
                 self.suppress_stick_until_centered = false;
             }
         }
@@ -688,10 +766,12 @@ impl GamepadProcessor {
             self.suppress_triggers_until_released = false;
         }
 
-        // 1. Continuous pan/tilt jog from Left Stick
+        // 1. Continuous pan/tilt jog from D-Pad hold (pure axis) or Left Stick
         let eff_lock = self.effective_axis_lock(base_lock);
         let (pan, tilt) = if self.suppress_stick_until_centered {
             (0.0, 0.0)
+        } else if dpad_x != 0.0 || dpad_y != 0.0 {
+            self.stick_config.map_stick(dpad_x, dpad_y, eff_lock)
         } else {
             self.stick_config
                 .map_stick(self.raw_pan, self.raw_tilt, eff_lock)
@@ -727,28 +807,41 @@ impl GamepadProcessor {
             }
         }
 
-        // 2. Sequential trigger zoom (L2 = out, R2 = in)
-        if !self.suppress_triggers_until_released && !zoom_in_flight {
-            let ready = match self.last_zoom_finished {
-                None => true,
-                Some((finished_at, ok)) => {
-                    let pause = if ok {
-                        ZOOM_STEP_PAUSE
-                    } else {
-                        ERROR_RETRY_BACKOFF
-                    };
-                    now.saturating_duration_since(finished_at) >= pause
+        // 2. Sequential trigger zoom (L2 = out, R2 = in), braking promptly on trigger release
+        //    or safety transitions (focus loss, disconnect, controller switch, emergency stop).
+        if !zoom_in_flight {
+            if !self.suppress_triggers_until_released
+                && let Some((delta, speed)) = self.compute_zoom_step()
+            {
+                let ready = match self.last_zoom_finished {
+                    None => true,
+                    Some((finished_at, ok)) => {
+                        let pause = if ok {
+                            ZOOM_STEP_PAUSE
+                        } else {
+                            ERROR_RETRY_BACKOFF
+                        };
+                        now.saturating_duration_since(finished_at) >= pause
+                    }
+                };
+                if ready {
+                    self.zoom_active = true;
+                    self.zoom_brake_pending = false;
+                    actions.push(GamepadAction::ZoomNudge { delta, speed });
                 }
-            };
-            if ready && let Some((delta, speed)) = self.compute_zoom_step() {
-                actions.push(GamepadAction::ZoomNudge { delta, speed });
+            } else {
+                self.request_zoom_brake_if_active();
+                if self.zoom_brake_pending {
+                    self.zoom_brake_pending = false;
+                    actions.push(GamepadAction::BrakeZoom);
+                }
             }
         }
 
-        // 3. Sequential right-stick roll trim
+        // 3. Sequential proportional right-stick roll trim
         if !self.suppress_stick_until_centered
             && !roll_in_flight
-            && self.raw_right_x.abs() > ROLL_STICK_DEADZONE
+            && let Some(delta) = self.compute_roll_step()
         {
             let ready = match self.last_roll_finished {
                 None => true,
@@ -762,8 +855,7 @@ impl GamepadProcessor {
                 }
             };
             if ready {
-                let delta = ROLL_NUDGE_DEG.copysign(self.raw_right_x);
-                actions.push(GamepadAction::RollNudge { delta });
+                actions.push(GamepadAction::RollStep { delta });
             }
         }
 
@@ -781,7 +873,8 @@ impl GamepadProcessor {
                 true
             }
             Some(_) if intentional => {
-                // Switch active controller cleanly without carrying stale stick/modifier state.
+                // Switch active controller cleanly without carrying stale stick/modifier/zoom state.
+                self.request_zoom_brake_if_active();
                 self.reset_active_inputs();
                 self.active_gamepad = Some(id);
                 true
@@ -796,10 +889,14 @@ impl GamepadProcessor {
         self.raw_right_x = 0.0;
         self.left_trigger = 0.0;
         self.right_trigger = 0.0;
+        self.left_trigger_analog = false;
+        self.right_trigger_analog = false;
         self.left_bumper = false;
         self.right_bumper = false;
         self.select_held = false;
         self.start_held = false;
+        self.dpad_held.clear();
+        self.zoom_active = false;
     }
 
     fn clear_jog_tracking(&mut self) {
@@ -943,22 +1040,37 @@ fn run_gamepad_thread(backend: BackendHandle, shutdown: Arc<AtomicBool>) {
     // - Jitter filtering happens in GamepadProcessor *after* neutral detection so a small
     //   release step (< 0.01) crossing the deadzone is never dropped and stuck moving.
     // Keep axis_dpad_to_button so hat-based D-pads map to standard DPad buttons.
-    let mut gilrs = match GilrsBuilder::new()
+    let (mut gilrs, gilrs_err) = match GilrsBuilder::new()
         .with_default_filters(false)
         .set_update_state(false)
         .build()
     {
-        Ok(g) => g,
+        Ok(g) => (Some(g), None),
         Err(err) => {
-            tracing::warn!("gamepad initialization unavailable: {err}");
-            backend.set_gamepad_status(GamepadStatus {
-                enabled: backend.is_gamepad_enabled(),
-                init_error: Some(format!("Gamepad unavailable: {err}")),
-                ..GamepadStatus::default()
-            });
-            return;
+            tracing::warn!("gilrs gamepad initialization unavailable: {err}");
+            (None, Some(err.to_string()))
         }
     };
+
+    let (mut steam, steam_err) = match SteamControllerManager::new() {
+        Ok(mgr) => (Some(mgr), None),
+        Err(err) => {
+            tracing::warn!("Steam Controller HID initialization unavailable: {err}");
+            (None, Some(err.to_string()))
+        }
+    };
+
+    if gilrs.is_none() && steam.is_none() {
+        let detail = gilrs_err
+            .or(steam_err)
+            .unwrap_or_else(|| "no controller backend available".to_owned());
+        backend.set_gamepad_status(GamepadStatus {
+            enabled: backend.is_gamepad_enabled(),
+            init_error: Some(format!("Gamepad unavailable: {detail}")),
+            ..GamepadStatus::default()
+        });
+        return;
+    }
 
     let mut processor = GamepadProcessor::new(StickConfig::default());
     let mut last_published_status: Option<GamepadStatus> = None;
@@ -966,26 +1078,69 @@ fn run_gamepad_thread(backend: BackendHandle, shutdown: Arc<AtomicBool>) {
     let _ = processor.set_input_active(last_input_active);
     let mut zoom_in_flight: Option<oneshot::Receiver<std::result::Result<(), CommandError>>> = None;
     let mut roll_in_flight: Option<oneshot::Receiver<std::result::Result<(), CommandError>>> = None;
+    let mut steam_events: Vec<GamepadInputEvent> = Vec::new();
 
     // Seed any controllers already connected before Nadir launched (Linux/Windows).
-    let preconnected: Vec<(usize, String)> = gilrs
-        .gamepads()
-        .filter(|(_, gp)| gp.is_connected())
-        .map(|(id, gp)| (usize::from(id), gp.name().to_owned()))
-        .collect();
-    for (id, name) in preconnected {
-        tracing::info!("gamepad detected at startup: {name} (id={id})");
-        let _ = processor.handle_event(GamepadInputEvent::Connected { id, name }, AxisLock::Free);
+    let hid_handles_triton = steam.is_some();
+    if let Some(g) = gilrs.as_ref() {
+        let preconnected: Vec<(usize, String)> = g
+            .gamepads()
+            .filter(|(_, gp)| {
+                gp.is_connected() && !(hid_handles_triton && is_gilrs_triton_gamepad(gp))
+            })
+            .map(|(id, gp)| (usize::from(id), gp.name().to_owned()))
+            .collect();
+        for (id, name) in preconnected {
+            tracing::info!("gamepad detected at startup: {name} (id={id})");
+            let _ =
+                processor.handle_event(GamepadInputEvent::Connected { id, name }, AxisLock::Free);
+        }
     }
 
-    publish_status_if_changed(&backend, &processor, &mut last_published_status);
+    if let Some(mgr) = steam.as_mut() {
+        steam_events.clear();
+        mgr.poll(Instant::now(), last_input_active, &mut steam_events);
+        for ev in steam_events.drain(..) {
+            if let GamepadInputEvent::Connected { id, ref name } = ev {
+                tracing::info!("Steam Controller detected at startup: {name} (id={id})");
+            }
+            let _ = processor.handle_event(ev, AxisLock::Free);
+        }
+    }
+
+    let gilrs_notice = gilrs_err
+        .as_deref()
+        .map(|err| format!("Standard gamepads unavailable: {err}"));
+
+    publish_status_if_changed(
+        &backend,
+        &processor,
+        steam
+            .as_ref()
+            .and_then(SteamControllerManager::permission_hint)
+            .or(gilrs_notice.as_deref()),
+        &mut last_published_status,
+    );
 
     while !shutdown.load(Ordering::Acquire) {
-        // Poll the first event with a short blocking timeout so we stay responsive to
-        // deadman heartbeats, focus loss, disable toggles, and clean shutdown.
-        let first = gilrs
-            .next_event_blocking(Some(POLL_TIMEOUT))
-            .filter_ev(&axis_dpad_to_button, &mut gilrs);
+        let poll_timeout = if steam
+            .as_ref()
+            .is_some_and(SteamControllerManager::has_connected_devices)
+        {
+            HID_ACTIVE_POLL_TIMEOUT
+        } else {
+            POLL_TIMEOUT
+        };
+
+        // Poll the first gilrs event with a short blocking timeout so we stay responsive to
+        // Steam Controller HID reports, deadman heartbeats, focus loss, and clean shutdown.
+        let first = if let Some(g) = gilrs.as_mut() {
+            g.next_event_blocking(Some(poll_timeout))
+                .filter_ev(&axis_dpad_to_button, g)
+        } else {
+            std::thread::sleep(poll_timeout);
+            None
+        };
 
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -1021,42 +1176,83 @@ fn run_gamepad_thread(backend: BackendHandle, shutdown: Arc<AtomicBool>) {
         // Track latched axis_lock locally across the batch so multiple L3 presses advance cleanly.
         let mut batch_base_lock = backend.axis_lock();
 
-        // Drain the first event plus up to MAX_EVENTS_PER_TICK queued events in a single batch.
-        let mut next_ev = first;
-        let mut drained = 0usize;
-        while let Some(ev) = next_ev {
-            if shutdown.load(Ordering::Acquire) {
-                break;
-            }
-            if !ev.is_dropped() {
-                gilrs.update(&ev);
-                if let Some(mapped) = convert_gilrs_event(&gilrs, ev) {
-                    if let GamepadInputEvent::Connected { id, ref name } = mapped {
-                        tracing::info!("gamepad connected: {name} (id={id})");
-                    } else if let GamepadInputEvent::Disconnected { id } = mapped {
-                        tracing::info!("gamepad disconnected (id={id})");
-                    }
-                    for action in processor.handle_event(mapped, batch_base_lock) {
-                        if let GamepadAction::SetAxisLock(next_lock) = action {
-                            batch_base_lock = next_lock;
+        // Drain the first gilrs event plus up to MAX_EVENTS_PER_TICK queued events in a single batch.
+        if let Some(g) = gilrs.as_mut() {
+            let mut next_ev = first;
+            let mut drained = 0usize;
+            while let Some(ev) = next_ev {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if !ev.is_dropped() {
+                    g.update(&ev);
+                    let gp = g.gamepad(ev.id);
+                    if hid_handles_triton && is_gilrs_triton_gamepad(&gp) {
+                        drained += 1;
+                        if drained >= MAX_EVENTS_PER_TICK {
+                            break;
                         }
-                        dispatch_action(
-                            &backend,
-                            gate_epoch,
-                            action,
-                            &mut zoom_in_flight,
-                            &mut roll_in_flight,
-                        );
+                        next_ev = g.next_event().filter_ev(&axis_dpad_to_button, g);
+                        continue;
+                    }
+                    if let Some(mapped) = convert_gilrs_event(g, ev) {
+                        if let GamepadInputEvent::Connected { id, ref name } = mapped {
+                            tracing::info!("gamepad connected: {name} (id={id})");
+                        } else if let GamepadInputEvent::Disconnected { id } = mapped {
+                            tracing::info!("gamepad disconnected (id={id})");
+                        }
+                        for action in processor.handle_event(mapped, batch_base_lock) {
+                            if let GamepadAction::SetAxisLock(next_lock) = action {
+                                batch_base_lock = next_lock;
+                            }
+                            dispatch_action(
+                                &backend,
+                                gate_epoch,
+                                action,
+                                &mut zoom_in_flight,
+                                &mut roll_in_flight,
+                            );
+                        }
                     }
                 }
+                drained += 1;
+                if drained >= MAX_EVENTS_PER_TICK {
+                    break;
+                }
+                next_ev = g.next_event().filter_ev(&axis_dpad_to_button, g);
             }
-            drained += 1;
-            if drained >= MAX_EVENTS_PER_TICK {
-                break;
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Poll direct HID Steam Controllers and feed events into the same processor pipeline.
+        if let Some(mgr) = steam.as_mut() {
+            steam_events.clear();
+            mgr.poll(Instant::now(), input_active, &mut steam_events);
+            for mapped in steam_events.drain(..) {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if let GamepadInputEvent::Connected { id, ref name } = mapped {
+                    tracing::info!("Steam Controller connected: {name} (id={id})");
+                } else if let GamepadInputEvent::Disconnected { id } = mapped {
+                    tracing::info!("Steam Controller disconnected (id={id})");
+                }
+                for action in processor.handle_event(mapped, batch_base_lock) {
+                    if let GamepadAction::SetAxisLock(next_lock) = action {
+                        batch_base_lock = next_lock;
+                    }
+                    dispatch_action(
+                        &backend,
+                        gate_epoch,
+                        action,
+                        &mut zoom_in_flight,
+                        &mut roll_in_flight,
+                    );
+                }
             }
-            next_ev = gilrs
-                .next_event()
-                .filter_ev(&axis_dpad_to_button, &mut gilrs);
         }
 
         if shutdown.load(Ordering::Acquire) {
@@ -1109,8 +1305,23 @@ fn run_gamepad_thread(backend: BackendHandle, shutdown: Arc<AtomicBool>) {
             );
         }
 
-        publish_status_if_changed(&backend, &processor, &mut last_published_status);
+        publish_status_if_changed(
+            &backend,
+            &processor,
+            steam
+                .as_ref()
+                .and_then(SteamControllerManager::permission_hint)
+                .or(gilrs_notice.as_deref()),
+            &mut last_published_status,
+        );
     }
+}
+
+fn is_gilrs_triton_gamepad(gp: &gilrs::Gamepad<'_>) -> bool {
+    matches!(
+        (gp.vendor_id(), gp.product_id()),
+        (Some(vid), Some(pid)) if is_triton_product(vid, pid)
+    )
 }
 
 fn convert_gilrs_event(gilrs: &gilrs::Gilrs, ev: gilrs::Event) -> Option<GamepadInputEvent> {
@@ -1150,8 +1361,25 @@ fn convert_gilrs_event(gilrs: &gilrs::Gilrs, ev: gilrs::Event) -> Option<Gamepad
                 _ => None,
             }
         }
-        EventType::ButtonPressed(btn, _) => map_gilrs_button(btn)
-            .map(|mapped| GamepadInputEvent::ButtonPressed { id, button: mapped }),
+        EventType::ButtonPressed(btn, _) => map_gilrs_button(btn).map(|mapped| {
+            // For analog triggers on gilrs controllers, preserve any fractional reading instead of
+            // letting a digital ButtonPressed threshold spike zoom to 100%.
+            if matches!(
+                mapped,
+                GamepadButton::LeftTrigger | GamepadButton::RightTrigger
+            ) && let Some(data) = gilrs.gamepad(ev.id).button_data(btn)
+            {
+                let v = f64::from(data.value());
+                if v > 0.0 && v < 1.0 {
+                    return GamepadInputEvent::ButtonChanged {
+                        id,
+                        button: mapped,
+                        value: v,
+                    };
+                }
+            }
+            GamepadInputEvent::ButtonPressed { id, button: mapped }
+        }),
         EventType::ButtonReleased(btn, _) => map_gilrs_button(btn)
             .map(|mapped| GamepadInputEvent::ButtonReleased { id, button: mapped }),
         EventType::ButtonChanged(btn, val, _) => {
@@ -1168,9 +1396,13 @@ fn convert_gilrs_event(gilrs: &gilrs::Gilrs, ev: gilrs::Event) -> Option<Gamepad
 fn publish_status_if_changed(
     backend: &BackendHandle,
     processor: &GamepadProcessor,
+    permission_hint: Option<&str>,
     last: &mut Option<GamepadStatus>,
 ) {
-    let status = processor.status();
+    let mut status = processor.status();
+    if status.active_name.is_none() {
+        status.init_error = permission_hint.map(str::to_owned);
+    }
     if last.as_ref() != Some(&status) {
         backend.set_gamepad_status(status.clone());
         *last = Some(status);
@@ -1210,16 +1442,6 @@ fn dispatch_action(
         GamepadAction::SetAxisLock(axis_lock) => {
             backend.send_gamepad_command(gate_epoch, Command::SetAxisLock { axis_lock });
         }
-        GamepadAction::PanTiltNudge { axis, delta } => {
-            backend.send_gamepad_command(
-                gate_epoch,
-                Command::Nudge {
-                    axis,
-                    delta,
-                    speed: None,
-                },
-            );
-        }
         GamepadAction::ZoomNudge { delta, speed } => {
             let rx = backend.dispatch_gamepad_command(
                 gate_epoch,
@@ -1230,6 +1452,21 @@ fn dispatch_action(
                 },
             );
             *zoom_in_flight = Some(rx);
+        }
+        GamepadAction::BrakeZoom => {
+            let rx = backend.dispatch_gamepad_command(
+                gate_epoch,
+                Command::Nudge {
+                    axis: NudgeAxis::Zoom,
+                    delta: 0.0,
+                    speed: Some(MAX_HTTP_ZOOM_SPEED),
+                },
+            );
+            *zoom_in_flight = Some(rx);
+        }
+        GamepadAction::RollStep { delta } => {
+            let rx = backend.dispatch_gamepad_roll_step(gate_epoch, delta);
+            *roll_in_flight = Some(rx);
         }
         GamepadAction::RollNudge { delta } => {
             let rx = backend.dispatch_gamepad_command(
@@ -1625,27 +1862,56 @@ mod tests {
             GamepadInputEvent::ButtonChanged {
                 id: 0,
                 button: GamepadButton::RightTrigger,
-                value: 0.10,
+                value: 0.05,
             },
             AxisLock::Free,
         );
         assert!(p.tick(t0, AxisLock::Free, false, false).is_empty());
 
-        // Pull R2 halfway -> positive zoom nudge.
+        // Digital ButtonPressed on an already-analog trigger must NOT spike to 100%.
+        p.handle_event(
+            GamepadInputEvent::ButtonPressed {
+                id: 0,
+                button: GamepadButton::RightTrigger,
+            },
+            AxisLock::Free,
+        );
+        assert!(p.tick(t0, AxisLock::Free, false, false).is_empty());
+
+        // Light trigger press -> slow zoom (small delta, low speed).
         p.handle_event(
             GamepadInputEvent::ButtonChanged {
                 id: 0,
                 button: GamepadButton::RightTrigger,
-                value: 0.50,
+                value: 0.15,
             },
             AxisLock::Free,
         );
-        let a1 = p.tick(t0, AxisLock::Free, false, false);
+        let a_light = p.tick(t0, AxisLock::Free, false, false);
+        let (d_light, spd_light) = match a_light.as_slice() {
+            [GamepadAction::ZoomNudge { delta, speed }] => (*delta, *speed),
+            other => panic!("expected light ZoomNudge, got {other:?}"),
+        };
+        assert!(d_light > 0.0 && d_light <= 0.10);
+        assert!(spd_light <= 2);
+        p.notify_zoom_finished(t0 + Duration::from_millis(10), true);
+
+        // Pull R2 halfway -> linearly faster than light press and roughly half of full press.
+        p.handle_event(
+            GamepadInputEvent::ButtonChanged {
+                id: 0,
+                button: GamepadButton::RightTrigger,
+                value: 0.53,
+            },
+            AxisLock::Free,
+        );
+        let a1 = p.tick(t0 + Duration::from_millis(60), AxisLock::Free, false, false);
         let (d_half, spd_half) = match a1.as_slice() {
             [GamepadAction::ZoomNudge { delta, speed }] => (*delta, *speed),
             other => panic!("expected ZoomNudge, got {other:?}"),
         };
-        assert!(d_half > 0.0);
+        assert!(d_half > d_light);
+        assert!(spd_half > spd_light);
 
         // While a zoom command is in flight, no second command is queued.
         assert!(
@@ -1653,11 +1919,11 @@ mod tests {
                 .is_empty()
         );
 
-        // Command finishes at t0 + 100ms; before ZOOM_STEP_PAUSE (60ms) -> still waiting.
+        // Command finishes at t0 + 100ms; before ZOOM_STEP_PAUSE (40ms) -> still waiting.
         p.notify_zoom_finished(t0 + Duration::from_millis(100), true);
         assert!(
             p.tick(
-                t0 + Duration::from_millis(140),
+                t0 + Duration::from_millis(120),
                 AxisLock::Free,
                 false,
                 false
@@ -1665,7 +1931,7 @@ mod tests {
             .is_empty()
         );
 
-        // Pull R2 to 1.0 and pass pause -> larger step & faster speed.
+        // Pull R2 to 1.0 and pass pause -> linear full step at full camera zoom speed (10).
         p.handle_event(
             GamepadInputEvent::ButtonChanged {
                 id: 0,
@@ -1675,7 +1941,7 @@ mod tests {
             AxisLock::Free,
         );
         let a2 = p.tick(
-            t0 + Duration::from_millis(170),
+            t0 + Duration::from_millis(150),
             AxisLock::Free,
             false,
             false,
@@ -1685,9 +1951,11 @@ mod tests {
             other => panic!("expected full ZoomNudge, got {other:?}"),
         };
         assert!(d_full > d_half);
-        assert!(spd_full >= spd_half);
+        assert!(((d_half / d_full) - 0.5).abs() < 0.05);
+        assert!(spd_full > spd_half);
+        assert_eq!(spd_full, MAX_HTTP_ZOOM_SPEED);
 
-        // Pressing both L2 and R2 equally cancels out cleanly.
+        // Pressing both L2 and R2 equally cancels out -> emits one braking stop, then stays idle.
         p.handle_event(
             GamepadInputEvent::ButtonChanged {
                 id: 0,
@@ -1697,6 +1965,16 @@ mod tests {
             AxisLock::Free,
         );
         p.notify_zoom_finished(t0 + Duration::from_millis(200), true);
+        assert_eq!(
+            p.tick(
+                t0 + Duration::from_millis(210),
+                AxisLock::Free,
+                false,
+                false
+            ),
+            vec![GamepadAction::BrakeZoom]
+        );
+        p.notify_zoom_finished(t0 + Duration::from_millis(220), true);
         assert!(
             p.tick(
                 t0 + Duration::from_millis(300),
@@ -1707,7 +1985,7 @@ mod tests {
             .is_empty()
         );
 
-        // Release R2 while keeping L2 pressed -> negative zoom out.
+        // Release R2 while keeping L2 pressed -> negative zoom out at full speed.
         p.handle_event(
             GamepadInputEvent::ButtonChanged {
                 id: 0,
@@ -1724,10 +2002,10 @@ mod tests {
         );
         assert!(matches!(
             a_out.as_slice(),
-            [GamepadAction::ZoomNudge { delta, .. }] if *delta < 0.0
+            [GamepadAction::ZoomNudge { delta, speed }] if *delta < 0.0 && *speed == MAX_HTTP_ZOOM_SPEED
         ));
 
-        // Releasing L2 immediately halts zoom with zero queued nudges.
+        // Releasing L2 emits one braking stop and then zero queued nudges.
         p.handle_event(
             GamepadInputEvent::ButtonReleased {
                 id: 0,
@@ -1736,6 +2014,16 @@ mod tests {
             AxisLock::Free,
         );
         p.notify_zoom_finished(t0 + Duration::from_millis(350), true);
+        assert_eq!(
+            p.tick(
+                t0 + Duration::from_millis(360),
+                AxisLock::Free,
+                false,
+                false
+            ),
+            vec![GamepadAction::BrakeZoom]
+        );
+        p.notify_zoom_finished(t0 + Duration::from_millis(370), true);
         assert!(
             p.tick(
                 t0 + Duration::from_millis(500),
@@ -1746,8 +2034,9 @@ mod tests {
             .is_empty()
         );
 
-        // Digital-only trigger press (no ButtonChanged) also drives zoom and stops on release.
-        p.handle_event(
+        // Digital-only trigger press on a fresh controller (no ButtonChanged ever seen) still works.
+        let mut p_digital = connected_processor();
+        p_digital.handle_event(
             GamepadInputEvent::ButtonPressed {
                 id: 0,
                 button: GamepadButton::RightTrigger,
@@ -1755,31 +2044,43 @@ mod tests {
             AxisLock::Free,
         );
         assert!(matches!(
-            p.tick(
-                t0 + Duration::from_millis(520),
-                AxisLock::Free,
-                false,
-                false
-            )
-            .as_slice(),
-            [GamepadAction::ZoomNudge { delta, .. }] if *delta > 0.0
+            p_digital
+                .tick(
+                    t0 + Duration::from_millis(520),
+                    AxisLock::Free,
+                    false,
+                    false
+                )
+                .as_slice(),
+            [GamepadAction::ZoomNudge { delta, speed }] if *delta > 0.0 && *speed == MAX_HTTP_ZOOM_SPEED
         ));
-        p.handle_event(
+        p_digital.handle_event(
             GamepadInputEvent::ButtonReleased {
                 id: 0,
                 button: GamepadButton::RightTrigger,
             },
             AxisLock::Free,
         );
-        p.notify_zoom_finished(t0 + Duration::from_millis(560), true);
-        assert!(
-            p.tick(
-                t0 + Duration::from_millis(700),
+        p_digital.notify_zoom_finished(t0 + Duration::from_millis(560), true);
+        assert_eq!(
+            p_digital.tick(
+                t0 + Duration::from_millis(570),
                 AxisLock::Free,
                 false,
                 false
-            )
-            .is_empty()
+            ),
+            vec![GamepadAction::BrakeZoom]
+        );
+        p_digital.notify_zoom_finished(t0 + Duration::from_millis(580), true);
+        assert!(
+            p_digital
+                .tick(
+                    t0 + Duration::from_millis(700),
+                    AxisLock::Free,
+                    false,
+                    false
+                )
+                .is_empty()
         );
     }
 
@@ -1981,32 +2282,63 @@ mod tests {
         let mut p = connected_processor();
         let t0 = Instant::now();
 
-        // Plain D-pad -> fine pan/tilt VISCA nudges.
-        assert_eq!(
+        // Plain D-pad hold -> continuous pure single-axis jog (like holding the joystick straight).
+        assert!(
             p.handle_event(
                 GamepadInputEvent::ButtonPressed {
                     id: 0,
                     button: GamepadButton::DPadLeft,
                 },
                 AxisLock::Free,
-            ),
-            vec![GamepadAction::PanTiltNudge {
-                axis: NudgeAxis::Pan,
-                delta: -DPAD_NUDGE_DEG,
-            }]
+            )
+            .is_empty()
         );
         assert_eq!(
-            p.handle_event(
-                GamepadInputEvent::ButtonPressed {
-                    id: 0,
-                    button: GamepadButton::DPadUp,
-                },
-                AxisLock::Free,
-            ),
-            vec![GamepadAction::PanTiltNudge {
-                axis: NudgeAxis::Tilt,
-                delta: DPAD_NUDGE_DEG,
+            p.tick(t0, AxisLock::Free, false, false),
+            vec![GamepadAction::Jog {
+                pan: -1.0,
+                tilt: 0.0,
+                axis_lock: AxisLock::Free,
             }]
+        );
+        // Releasing DPadLeft stops the jog immediately.
+        p.handle_event(
+            GamepadInputEvent::ButtonReleased {
+                id: 0,
+                button: GamepadButton::DPadLeft,
+            },
+            AxisLock::Free,
+        );
+        assert_eq!(
+            p.tick(t0 + Duration::from_millis(20), AxisLock::Free, false, false),
+            vec![GamepadAction::StopJogIfOwner]
+        );
+        // Holding DPadUp drives pure +1.0 tilt, then stops on release.
+        p.handle_event(
+            GamepadInputEvent::ButtonPressed {
+                id: 0,
+                button: GamepadButton::DPadUp,
+            },
+            AxisLock::Free,
+        );
+        assert_eq!(
+            p.tick(t0 + Duration::from_millis(40), AxisLock::Free, false, false),
+            vec![GamepadAction::Jog {
+                pan: 0.0,
+                tilt: 1.0,
+                axis_lock: AxisLock::Free,
+            }]
+        );
+        p.handle_event(
+            GamepadInputEvent::ButtonReleased {
+                id: 0,
+                button: GamepadButton::DPadUp,
+            },
+            AxisLock::Free,
+        );
+        assert_eq!(
+            p.tick(t0 + Duration::from_millis(60), AxisLock::Free, false, false),
+            vec![GamepadAction::StopJogIfOwner]
         );
 
         // Select + D-pad -> direct recall shots 1..4 (indices 0..3).
@@ -2125,25 +2457,51 @@ mod tests {
             vec![GamepadAction::SetRoll(0.0)]
         );
 
-        // Right stick X emits sequential roll nudges.
+        // Right stick X emits proportional sequential roll nudges (gentle -> larger at full throw).
         p.handle_event(
             GamepadInputEvent::AxisChanged {
                 id: 0,
                 axis: GamepadAxis::RightStickX,
-                value: -0.7,
+                value: -0.4,
             },
             AxisLock::Free,
         );
-        assert_eq!(
-            p.tick(t0, AxisLock::Free, false, false),
-            vec![GamepadAction::RollNudge {
-                delta: -ROLL_NUDGE_DEG
-            }]
+        let roll_gentle = p.tick(
+            t0 + Duration::from_millis(100),
+            AxisLock::Free,
+            false,
+            false,
         );
+        let d_gentle = match roll_gentle.as_slice() {
+            [GamepadAction::RollStep { delta }] => *delta,
+            other => panic!("expected gentle RollStep, got {other:?}"),
+        };
+        assert!(d_gentle < 0.0 && d_gentle.abs() <= 0.5);
         assert!(
-            p.tick(t0 + Duration::from_millis(50), AxisLock::Free, false, true)
+            p.tick(t0 + Duration::from_millis(120), AxisLock::Free, false, true)
                 .is_empty()
         );
+        p.notify_roll_finished(t0 + Duration::from_millis(120), true);
+        p.handle_event(
+            GamepadInputEvent::AxisChanged {
+                id: 0,
+                axis: GamepadAxis::RightStickX,
+                value: 1.0,
+            },
+            AxisLock::Free,
+        );
+        let roll_full = p.tick(
+            t0 + Duration::from_millis(180),
+            AxisLock::Free,
+            false,
+            false,
+        );
+        let d_full = match roll_full.as_slice() {
+            [GamepadAction::RollStep { delta }] => *delta,
+            other => panic!("expected full RollStep, got {other:?}"),
+        };
+        assert!(d_full > d_gentle.abs());
+        assert!((d_full - 1.5).abs() < 1e-9);
 
         // Shot cycling & collision-free naming helpers.
         let s1 = make_shot("Gamepad 1");
@@ -2161,5 +2519,237 @@ mod tests {
         assert_eq!(select_shot_by_index(&shots, 1), Some(s2.id));
         assert_eq!(select_shot_by_index(&shots, 9), None);
         assert_eq!(next_gamepad_shot_name(&shots), "Gamepad 3");
+    }
+
+    #[test]
+    fn zoom_brake_fires_on_focus_loss_gate_bump_disconnect_switch_and_estop() {
+        let t0 = Instant::now();
+
+        // 1. Focus loss while zoom is in flight -> waits for completion, then brakes even while inactive.
+        let mut p = connected_processor();
+        p.handle_event(
+            GamepadInputEvent::ButtonChanged {
+                id: 0,
+                button: GamepadButton::RightTrigger,
+                value: 1.0,
+            },
+            AxisLock::Free,
+        );
+        assert!(matches!(
+            p.tick(t0, AxisLock::Free, false, false).as_slice(),
+            [GamepadAction::ZoomNudge { .. }]
+        ));
+        let _ = p.set_input_active(false);
+        assert!(
+            p.tick(t0 + Duration::from_millis(10), AxisLock::Free, true, false)
+                .is_empty()
+        );
+        p.notify_zoom_finished(t0 + Duration::from_millis(20), true);
+        assert_eq!(
+            p.tick(t0 + Duration::from_millis(20), AxisLock::Free, false, false),
+            vec![GamepadAction::BrakeZoom]
+        );
+        assert!(
+            p.tick(t0 + Duration::from_millis(40), AxisLock::Free, false, false)
+                .is_empty()
+        );
+
+        // 2. Gate bump during active zoom -> brakes immediately once not in flight.
+        let mut p2 = connected_processor();
+        p2.handle_event(
+            GamepadInputEvent::ButtonChanged {
+                id: 0,
+                button: GamepadButton::LeftTrigger,
+                value: 1.0,
+            },
+            AxisLock::Free,
+        );
+        assert!(matches!(
+            p2.tick(t0, AxisLock::Free, false, false).as_slice(),
+            [GamepadAction::ZoomNudge { .. }]
+        ));
+        let _ = p2.on_gate_bumped();
+        assert_eq!(
+            p2.tick(t0 + Duration::from_millis(10), AxisLock::Free, false, false),
+            vec![GamepadAction::BrakeZoom]
+        );
+
+        // 3. Emergency stop (B) during active zoom -> brakes zoom too.
+        let mut p3 = connected_processor();
+        p3.handle_event(
+            GamepadInputEvent::ButtonChanged {
+                id: 0,
+                button: GamepadButton::RightTrigger,
+                value: 1.0,
+            },
+            AxisLock::Free,
+        );
+        assert!(matches!(
+            p3.tick(t0, AxisLock::Free, false, false).as_slice(),
+            [GamepadAction::ZoomNudge { .. }]
+        ));
+        assert_eq!(
+            p3.handle_event(
+                GamepadInputEvent::ButtonPressed {
+                    id: 0,
+                    button: GamepadButton::East,
+                },
+                AxisLock::Free,
+            ),
+            vec![GamepadAction::EmergencyStop]
+        );
+        assert_eq!(
+            p3.tick(t0 + Duration::from_millis(10), AxisLock::Free, false, false),
+            vec![GamepadAction::BrakeZoom]
+        );
+
+        // 4. Active controller switch and active controller disconnect both brake zoom.
+        let mut p4 = connected_processor();
+        p4.handle_event(
+            GamepadInputEvent::Connected {
+                id: 1,
+                name: "Second Pad".to_owned(),
+            },
+            AxisLock::Free,
+        );
+        p4.handle_event(
+            GamepadInputEvent::ButtonChanged {
+                id: 0,
+                button: GamepadButton::RightTrigger,
+                value: 1.0,
+            },
+            AxisLock::Free,
+        );
+        assert!(matches!(
+            p4.tick(t0, AxisLock::Free, false, false).as_slice(),
+            [GamepadAction::ZoomNudge { .. }]
+        ));
+        let _ = p4.handle_event(
+            GamepadInputEvent::ButtonPressed {
+                id: 1,
+                button: GamepadButton::South,
+            },
+            AxisLock::Free,
+        );
+        assert_eq!(
+            p4.tick(t0 + Duration::from_millis(10), AxisLock::Free, false, false),
+            vec![GamepadAction::BrakeZoom]
+        );
+        p4.handle_event(
+            GamepadInputEvent::ButtonChanged {
+                id: 1,
+                button: GamepadButton::LeftTrigger,
+                value: 1.0,
+            },
+            AxisLock::Free,
+        );
+        p4.notify_zoom_finished(t0 + Duration::from_millis(20), true);
+        assert!(matches!(
+            p4.tick(t0 + Duration::from_millis(70), AxisLock::Free, false, false)
+                .as_slice(),
+            [GamepadAction::ZoomNudge { .. }]
+        ));
+        let _ = p4.handle_event(GamepadInputEvent::Disconnected { id: 1 }, AxisLock::Free);
+        assert_eq!(
+            p4.tick(t0 + Duration::from_millis(80), AxisLock::Free, false, false),
+            vec![GamepadAction::BrakeZoom]
+        );
+    }
+
+    #[test]
+    fn dpad_stays_strictly_single_axis_when_rolling_directions_and_respects_axis_lock() {
+        let mut p = connected_processor();
+        let t0 = Instant::now();
+
+        p.handle_event(
+            GamepadInputEvent::ButtonPressed {
+                id: 0,
+                button: GamepadButton::DPadUp,
+            },
+            AxisLock::Free,
+        );
+        assert_eq!(
+            p.tick(t0, AxisLock::Free, false, false),
+            vec![GamepadAction::Jog {
+                pan: 0.0,
+                tilt: 1.0,
+                axis_lock: AxisLock::Free,
+            }]
+        );
+
+        // Rolling onto Right while Up is still held switches strictly to pure Right (never diagonal).
+        p.handle_event(
+            GamepadInputEvent::ButtonPressed {
+                id: 0,
+                button: GamepadButton::DPadRight,
+            },
+            AxisLock::Free,
+        );
+        assert_eq!(
+            p.tick(t0 + Duration::from_millis(50), AxisLock::Free, false, false),
+            vec![GamepadAction::Jog {
+                pan: 1.0,
+                tilt: 0.0,
+                axis_lock: AxisLock::Free,
+            }]
+        );
+
+        // Under TiltOnly axis lock, holding Right stops the jog cleanly.
+        assert_eq!(
+            p.tick(
+                t0 + Duration::from_millis(100),
+                AxisLock::TiltOnly,
+                false,
+                false
+            ),
+            vec![GamepadAction::StopJogIfOwner]
+        );
+
+        // Releasing Right while Up is still held seamlessly falls back to pure Up.
+        p.handle_event(
+            GamepadInputEvent::ButtonReleased {
+                id: 0,
+                button: GamepadButton::DPadRight,
+            },
+            AxisLock::Free,
+        );
+        assert_eq!(
+            p.tick(
+                t0 + Duration::from_millis(150),
+                AxisLock::Free,
+                false,
+                false
+            ),
+            vec![GamepadAction::Jog {
+                pan: 0.0,
+                tilt: 1.0,
+                axis_lock: AxisLock::Free,
+            }]
+        );
+
+        // Pressing Select while DPadUp is held does not prevent DPadUp release from stopping jog.
+        p.handle_event(
+            GamepadInputEvent::ButtonPressed {
+                id: 0,
+                button: GamepadButton::Select,
+            },
+            AxisLock::Free,
+        );
+        p.handle_event(
+            GamepadInputEvent::ButtonReleased {
+                id: 0,
+                button: GamepadButton::DPadUp,
+            },
+            AxisLock::Free,
+        );
+        assert_eq!(
+            p.tick(
+                t0 + Duration::from_millis(200),
+                AxisLock::Free,
+                false,
+                false
+            ),
+            vec![GamepadAction::StopJogIfOwner]
+        );
     }
 }
