@@ -8,6 +8,7 @@ mod instance;
 mod mac_capture;
 mod preview;
 mod server;
+mod steam_controller;
 mod ui;
 
 use std::net::IpAddr;
@@ -18,7 +19,8 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AppContext as _, Bounds, Size, TitlebarOptions, WindowBounds, WindowOptions, point, px,
+    AppContext as _, Bounds, KeyBinding, Menu, MenuItem, Size, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, point, px,
 };
 use nadir_core::{Config, ShotStore};
 use tracing_subscriber::EnvFilter;
@@ -29,6 +31,8 @@ use crate::instance::InstanceGuard;
 use crate::preview::PreviewRuntime;
 use crate::ui::NadirView;
 use crate::ui::theme::apply_nadir_theme;
+
+actions!(nadir, [Quit, CloseWindow]);
 
 /// Owns all background runtimes and guarantees the preview & gamepad threads shut down
 /// (stopping any gamepad-owned jog) before the Tokio backend tears down.
@@ -179,6 +183,28 @@ fn main() -> Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             apply_nadir_theme(initial_theme, cx);
+
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &CloseWindow, cx| {
+                if let Some(window) = cx.active_window() {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+            });
+            #[cfg(target_os = "macos")]
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-w", CloseWindow, None),
+            ]);
+            #[cfg(not(target_os = "macos"))]
+            cx.bind_keys([
+                KeyBinding::new("ctrl-q", Quit, None),
+                KeyBinding::new("alt-f4", Quit, None),
+                KeyBinding::new("ctrl-w", CloseWindow, None),
+            ]);
+            cx.set_menus([
+                Menu::new("Nadir").items([MenuItem::action("Quit Nadir", Quit)]),
+                Menu::new("Window").items([MenuItem::action("Close Window", CloseWindow)]),
+            ]);
 
             let main_window_slot: Arc<Mutex<Option<gpui_kit::AnyWindowHandle>>> =
                 Arc::new(Mutex::new(None));

@@ -839,7 +839,7 @@ impl CameraController {
         ensure_roll_bias(&self.http, target, true).await
     }
 
-    /// Nudge global roll trim relative to the current angle.
+    /// Nudge global roll trim relative to the current angle and verify by readback.
     pub async fn nudge_roll_bias(&self, delta_deg: f64) -> Result<f64> {
         if !delta_deg.is_finite() {
             return Err(Error::InvalidParameter(format!(
@@ -849,6 +849,19 @@ impl CameraController {
         let _guard = self.motion_lock.lock().await;
         let current = self.http.get_roll_bias().await?;
         ensure_roll_bias(&self.http, current + delta_deg, true).await
+    }
+
+    /// Nudge global roll trim relative to the current angle without the 350 ms readback settle
+    /// wait, for responsive continuous analog-stick roll adjustments.
+    pub async fn nudge_roll_bias_fast(&self, delta_deg: f64) -> Result<f64> {
+        if !delta_deg.is_finite() {
+            return Err(Error::InvalidParameter(format!(
+                "roll nudge delta must be finite, got {delta_deg}"
+            )));
+        }
+        let _guard = self.motion_lock.lock().await;
+        let current = self.http.get_roll_bias().await?;
+        self.http.set_roll_bias(current + delta_deg).await
     }
 
     /// Save the camera's current pose into preset `slot` (`0..=2`) and promote it to Boot Initial State.

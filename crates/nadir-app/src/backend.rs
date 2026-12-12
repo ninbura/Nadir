@@ -137,6 +137,12 @@ pub enum BackendRequest {
     },
     /// Stop jog only if `caller_id` currently owns the active jog session (used on WS/gamepad disconnect).
     StopJogIfOwner { caller_id: u64 },
+    /// Fast unverified roll-trim step for continuous analog-stick input (gated by `gate_epoch`).
+    GamepadRollStep {
+        gate_epoch: u64,
+        delta: f64,
+        reply: oneshot::Sender<std::result::Result<(), CommandError>>,
+    },
     /// Configure and connect (or reconnect) the active camera to an IP address.
     ConnectCamera { ip: IpAddr },
     /// Disconnect from the active camera without changing saved IP (disables auto-reconnect until Connect/Wake).
@@ -242,8 +248,18 @@ impl GamepadGate {
     }
 
     fn allows_command(&self, expected_epoch: Option<u64>, command: &Command) -> bool {
-        // Explicit emergency stop is always permitted so a user can always halt motion.
-        if matches!(command, Command::Stop) {
+        // Explicit emergency stop and zero-delta zoom brakes are always permitted so a user
+        // (or focus-loss / disconnect cleanup) can always halt motion.
+        if matches!(command, Command::Stop)
+            || matches!(
+                command,
+                Command::Nudge {
+                    axis: NudgeAxis::Zoom,
+                    delta,
+                    ..
+                } if *delta == 0.0
+            )
+        {
             return true;
         }
         if !self.is_input_active() {
@@ -431,6 +447,25 @@ impl BackendHandle {
         if let Ok(mut guard) = self.gamepad_gate.status.lock() {
             *guard = status;
         }
+    }
+
+    /// Enqueue a fast continuous right-stick roll trim step gated by `gate_epoch`.
+    pub fn dispatch_gamepad_roll_step(
+        &self,
+        gate_epoch: u64,
+        delta: f64,
+    ) -> oneshot::Receiver<std::result::Result<(), CommandError>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if !self.gamepad_gate.is_input_active() || self.gamepad_gate.gate_epoch() != gate_epoch {
+            let _ = reply_tx.send(Ok(()));
+            return reply_rx;
+        }
+        let _ = self.tx.send(BackendRequest::GamepadRollStep {
+            gate_epoch,
+            delta,
+            reply: reply_tx,
+        });
+        reply_rx
     }
 
     /// Stop active jog only if `caller_id` currently owns it (prevents one WS client disconnect from stopping another).
@@ -2286,7 +2321,9 @@ impl BackendEngine {
                             .nudge_tilt(delta, speed.unwrap_or(default_speed))
                             .await
                             .map(|_| ()),
-                        NudgeAxis::Roll => controller.nudge_roll_bias(delta).await.map(|_| ()),
+                        NudgeAxis::Roll => controller.nudge_roll_bias(delta).await.map(|r| {
+                            self.publish_status(|st| st.roll_bias = Some(r));
+                        }),
                         NudgeAxis::Zoom => controller
                             .nudge_zoom(delta, speed.unwrap_or(5))
                             .await
@@ -3072,6 +3109,34 @@ async fn run_backend_loop(
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
                             eng.stop_jog_if_owner_locked(caller_id, stop_epoch).await;
+                        });
+                    }
+                    BackendRequest::GamepadRollStep {
+                        gate_epoch,
+                        delta,
+                        reply,
+                    } => {
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            if !eng.gamepad_gate.is_input_active()
+                                || eng.gamepad_gate.gate_epoch() != gate_epoch
+                            {
+                                let _ = reply.send(Ok(()));
+                                return;
+                            }
+                            let res = match eng.active_controller().await {
+                                Ok(controller) => controller
+                                    .nudge_roll_bias_fast(delta)
+                                    .await
+                                    .map(|r| {
+                                        eng.publish_status(|st| st.roll_bias = Some(r));
+                                    })
+                                    .map_err(|e| {
+                                        CommandError::new(core_error_to_code(&e), e.to_string())
+                                    }),
+                                Err(err) => Err(err),
+                            };
+                            let _ = reply.send(res);
                         });
                     }
                     BackendRequest::ConnectCamera { ip } => {
